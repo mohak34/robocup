@@ -19,6 +19,7 @@ from .env import OBS_DIM, STATE_DIM, Match, MatchConfig
 from .evaluation import evaluate, summarize
 from .mappo import ActorCritic, PPOConfig, gae, update
 from .policies import BASELINES, Policy
+from .sampling import Sampling, SnapshotSampler
 from .types import Array
 
 
@@ -38,6 +39,7 @@ class Config:
     eval_every: int = 10
     eval_seed: int = 1000000
     eval_pairs: int = 3
+    sampling: Sampling = "uniform"
 
     def __post_init__(self) -> None:
         for i in (
@@ -54,6 +56,8 @@ class Config:
                 raise ValueError("sizes, counts and periods must be positive integers")
         if not 0 <= self.seed < self.eval_seed < 2**63 or self.matches * self.match.steps < 2:
             raise ValueError("invalid seed range or fewer than two rollout steps")
+        if self.sampling not in ("uniform", "performance"):
+            raise ValueError("sampling must be uniform or performance")
         for x in (self.self_play, self.gamma, self.lam):
             if not 0 <= x <= 1:
                 raise ValueError("self_play, gamma and lam must be in [0, 1]")
@@ -117,16 +121,26 @@ class Trainer:
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=config.learning_rate)
         self.iteration = 0
         self.pool: list[tuple[int, ActorCritic]] = []
+        self.sampler = SnapshotSampler(config.sampling, config.eval_seed)
         self.freeze()
 
     def freeze(self) -> None:
+        if self.pool and self.iteration < self.pool[-1][0]:
+            raise ValueError("cannot freeze an earlier iteration")
+        if self.pool and self.pool[-1][0] == self.iteration:
+            return
         snapshot = deepcopy(self.model).eval().requires_grad_(False)
         self.pool.append((self.iteration, snapshot))
         self.pool = self.pool[-self.config.pool_size :]
+        self.sampler.set_pool([i for i, _ in self.pool])
 
     def opponent(self) -> tuple[str, Policy]:
         if self.rng.random() < self.config.self_play:
-            index, model = self.rng.choice(self.pool)
+            if self.config.sampling == "uniform":
+                # choice and choices consume the generator differently, even at equal weights.
+                index, model = self.rng.choice(self.pool)
+            else:
+                index, model = self.rng.choices(self.pool, weights=self.sampler.probabilities())[0]
             return f"snapshot-{index}", inference(model)
         name = self.rng.choice(("shape", "chase"))
         return name, BASELINES[name]
@@ -138,7 +152,8 @@ class Trainer:
         rows, opponents = [], []
         for i in range(c.matches):
             side = (self.iteration * c.matches + i) % 2
-            game = Match(c.match, self.rng.randrange(c.eval_seed))
+            seed = self.rng.randrange(c.eval_seed)
+            game = Match(c.match, seed)
             name, other = self.opponent()
             opponents.append(name)
             for _ in range(c.match.steps):
@@ -153,7 +168,11 @@ class Trainer:
                 logs.append(log_prob)
                 rewards.append(float(result.rewards[side]))
                 dones.append(result.done)
-            rows.append(game.metrics(side))
+            row = game.metrics(side)
+            rows.append(row)
+            self.sampler.record(
+                name, seed=seed, done=dones[-1], goal_difference=row["goal_difference"]
+            )
         shared = torch.as_tensor(np.stack(states), dtype=torch.float32)
         values = self.model.value(shared)
         advantages, returns = gae(
@@ -195,6 +214,7 @@ class Trainer:
             "iteration": self.iteration,
             "steps": self.iteration * c.match.steps * c.matches,
             "opponents": opponents,
+            "sampling": {"mode": c.sampling, "next": self.sampler.diagnostics()},
             "rollout": summarize(rows),
             "ppo": stats,
         }
@@ -212,6 +232,7 @@ class Trainer:
             "model": self.model.state_dict(),
             "optimizer": self.optimizer.state_dict(),
             "pool": [(i, m.state_dict()) for i, m in self.pool],
+            "sampler": self.sampler.history,
             "random": self.rng.getstate(),
             "torch_rng": torch.get_rng_state(),
         }
@@ -229,6 +250,15 @@ class Trainer:
         data = _checkpoint(path)
         trainer = cls(Config.parse(data["config"]))
         trainer.iteration = data["iteration"]
+        indices = [i for i, _ in data["pool"]]
+        trainer.sampler.set_pool(indices)
+        if len(indices) > trainer.config.pool_size or indices[-1] > trainer.iteration:
+            raise ValueError("invalid checkpoint pool size or snapshot iteration")
+        # Legacy v1 checkpoints had neither a sampling mode nor results.
+        if ("sampler" in data) != ("sampling" in data["config"]):
+            raise ValueError("sampler history and sampling mode must be saved together")
+        if "sampler" in data:
+            trainer.sampler.restore(data["sampler"])
         trainer.model.load_state_dict(data["model"])
         trainer.optimizer.load_state_dict(data["optimizer"])
         trainer.pool.clear()

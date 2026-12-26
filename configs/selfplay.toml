@@ -7,6 +7,7 @@ lam = 0.95
 snapshot_every = 5
 pool_size = 8
 self_play = 0.7
+sampling = "uniform" # "performance" favors difficult and unseen frozen opponents
 eval_every = 10
 eval_seed = 1000000
 eval_pairs = 3

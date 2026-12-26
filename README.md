@@ -39,7 +39,7 @@ uv run --locked python -m robocup league --policies shape chase idle --seed 7 --
 uv run --locked python -m robocup inspect runs/mini/games/7.shape.chase.json --svg runs/mini/game.svg
 ```
 
-The Python entry point is `robocup.league.run_league(out, policies, config, seeds, *, workers=1, limit=None, repair=False)`. Pass a `Path`, policy strings, `MatchConfig` and distinct integer seeds. Guard a multiprocessing script with `if __name__ == "__main__":`. Workers are local spawned processes (1–4; one runs inline). Each has at most one outstanding game and caches up to eight policies. For small matches process startup and replay I/O can dominate. Use one worker on memory-constrained systems, especially with Torch.
+The Python entry point is `robocup.league.run_league(out, policies, config, seeds, *, workers=1, limit=None, repair=False)`. Pass a `Path`, policy strings, `MatchConfig` and distinct integer seeds. Guard a multiprocessing script with `if __name__ == "__main__":`. Choose 1–4 local workers. A single worker or one remaining fixture runs inline. Each worker has at most one outstanding game and caches up to eight policies. Replay memory scales with match length and worker count; standings retain per-game metrics. Process startup and replay I/O can dominate short games.
 
 **Persistence.** Use a dedicated local POSIX directory with `flock`, atomic rename and directory sync. A single coordinator locks the directory and atomically commits each checksummed trajectory. The [manifest](examples/league/manifest.json) fixes seeds, labels, policy digests, match parameters, engine source and runtime versions. Rerun with the same inputs after interruption: completed games are validated against their fixture, starting world, score and event-derived metrics. Missing games run again. An invalid game stops the run; `--repair` explicitly replays damaged files. Fix file permissions or nonregular paths directly. A changed manifest requires a new output directory. Only a complete schedule produces `report.json`. The checks protect against accidental corruption; they neither authenticate files nor prove that every coordinate follows the physics.
 
@@ -57,7 +57,9 @@ Use `label=path.pt` for the current actor or `label=path.pt@iteration` for a ret
 uv run --locked --extra rl python -m robocup league --policies shape chase latest=runs/selfplay/latest.pt earlier=runs/selfplay/latest.pt@95 --seed 1000000 --seeds 3 --out runs/checkpoint-league
 ```
 
-Identity uses the deterministic actor tensors and implementation, independent of file location, optimizer state and checkpoint serialization. Duplicate actors, missing snapshots and changed weights under the same label are rejected. Use immutable trusted checkpoints and separate evaluation seeds. League reports are read-only inputs for human analysis; they never feed the training sampler.
+Identity uses the deterministic actor tensors and implementation, independent of file location, optimizer state and checkpoint serialization. Duplicate actors, missing snapshots and changed weights under the same label are rejected. Use immutable trusted checkpoints and separate evaluation seeds. ZIP checkpoints are memory-mapped during inference loading; never truncate an input in place. Each cached inference policy retains just its actor. League reports never feed the training sampler.
+
+The included replays and report predate the performance changes. Inspect them directly, or use a fresh `--out` for a new league. Source fingerprints intentionally prevent continuing a league across changes to the simulator or policies.
 
 ## Simulator API
 
@@ -93,6 +95,7 @@ Team 0 (A) attacks world +x and team 1 (B) attacks −x. Both receive observatio
 - Every 100 ms, each robot sends four finite numbers in `[-1, 1]`: desired planar velocity xy and kick xy. Each vector is capped at unit length. Omnidirectional discs accelerate at up to 10 m/s² toward a 2.5 m/s speed limit.
 - A kick needs magnitude ≥ 0.55 and center distance ≤ 0.48 m at tick start. It sets ball velocity to the capped vector times 7.5 m/s and blocks the next six ticks. Closest eligible robot wins, then strongest; an exact tie cancels the kick.
 - Ten 10 ms substeps resolve contacts between robots (radius 0.22 m), the ball (0.10 m), posts and boards. Robot-to-ball mass ratio is 4:1. Robot collisions are inelastic. Ball restitution is 0.5 against robots and 0.8 against boards; free velocity decays exponentially at 0.65/s.
+- Before solving contacts, the simulator bounds each body's travel along each axis. If every pair stays separated and all bodies remain inside the boards, only movement and drag run for those ten substeps. Crowded ticks still pay for the bound and the full solver.
 - The ball center must cross an end line with the entire ball fitting between the posts (2.5 m opening). Own goals count for the opposing side. After each goal the conceding team starts nearer the center. Play ends at the time limit, and draws stand. There are no fouls, offsides or out-of-bounds stoppages.
 
 ### What counts as a pass?
@@ -109,13 +112,15 @@ The shared team reward is zero-sum. From A's perspective: `goals_for − goals_a
 
 The optional CPU PyTorch implementation uses one shared two-layer actor, a learned diagonal Gaussian scale and a tanh transform with a stable log-Jacobian. A separate MLP predicts one centralized team value per timestep. Rollouts store pre-tanh actions and old log probabilities. GAE stops at match boundaries; goals continue the same episode. PPO normalizes team advantages, clips per-player ratios and value changes, estimates bounded-action entropy by sampling, and clips gradient norms. Minibatches shuffle timesteps while keeping teammates together.
 
+The simulator builds all six local observations together in float64. The learner acts on three robots at once and stores a fixed float32 rollout of `matches × steps` ticks, plus boolean terminal masks. Collection stays sequential across matches because the opponent sampler can change after each one. GAE processes one column per match, then returns to match-major order for PPO. Frozen networks and the evaluated learner use the actor mean directly. Neither collection nor periodic evaluation records replays.
+
 The [default config](configs/selfplay.toml) alternates sides across four complete matches per iteration. With probability 0.7 the opponent comes from the frozen pool; otherwise it is `shape` or `chase`. The pool starts with the initial network, adds a snapshot every five iterations and keeps the newest eight. Opponents and evaluation use deterministic actor means. Every ten iterations, evaluation plays both sides against both fixed policies on three held-out seeds. JSON lines include opponent IDs, match metrics, losses, entropy, approximate KL, clip fraction and gradient norm.
 
 `sampling = "uniform"` preserves the original random stream. For a new run, set `sampling = "performance"` to allocate 80% of the self-play distribution proportionally to `(1 + losses + 0.5 × draws) / (1 + games)` and spread 20% uniformly. Results are from the learner's perspective over the last 16 completed training games per active snapshot. The prior gives unseen opponents full weight; the uniform floor retains easier opponents. This may oversample unbeatable opponents. Held-out seeds (`seed >= eval_seed`), unfinished games and scripted opponents never contribute. Eviction drops the history. `sampling.next` reports recent W/D/L and probabilities conditional on self-play. Checkpoints preserve histories, mode and RNG; legacy checkpoints resume uniformly with empty histories.
 
 ### Future training and inference
 
-These commands are for a future experiment. The optimizer loop and learning performance have not been exercised.
+**Untested performance pass.** The changes have had source and diff review only. There are no timings or training results. Before a long run, compare seeded trajectories with the saved replay, then compare a resumed run against an uninterrupted run with identical settings. Check the next opponent IDs, losses, model tensors and Adam moments. Measure collection, evaluation and checkpoint I/O separately.
 
 ```sh
 uv run --locked --extra rl python -m robocup.train --config configs/selfplay.toml --until 100 --out runs/selfplay/latest.pt
@@ -124,7 +129,7 @@ uv run --locked --extra rl python -m robocup evaluate --policy runs/selfplay/lat
 uv run --locked --extra rl python -m robocup demo --home runs/selfplay/latest.pt --away shape --out runs/inspection
 ```
 
-`--until` is the total iteration count. After each completed iteration an atomic replacement saves the model, Adam state, pool, config, iteration, opponent/seed generator and CPU Torch RNG. Resume uses the embedded config and continues at a match boundary. Supply another `--out` to preserve the original checkpoint. Only load trusted local files. The simulator uses dedicated NumPy generators; reproduce runs with the same software and hardware. Bitwise agreement across platforms is not guaranteed.
+`--until` is the total iteration count. The CLI serializes the report and checks learner parameters and Adam state before replacing the checkpoint. Each save writes and syncs a temporary file in the output directory, renames it and syncs the directory on POSIX. Use a regular file and leave room for both copies. Resume reads the version 1 model, Adam state, frozen pool, sampler, config, iteration, opponent/seed generator and CPU Torch RNG. Supply another `--out` to preserve the original. The simulator uses dedicated NumPy generators; reproduce runs with the same software and hardware. Bitwise agreement across platforms is not guaranteed.
 
 ### Focused checks
 

@@ -3,7 +3,7 @@ import json
 import pytest
 
 from robocup.env import Match
-from robocup.standings import GameResult, standings
+from robocup.standings import GameResult, _cycles, standings
 
 
 def game(home: str, away: str, seed: int, margin: int) -> GameResult:
@@ -95,6 +95,17 @@ def test_tied_points_leave_longer_cycle_even_with_unequal_goals() -> None:
     dominance = standings(games)["dominance"]
     assert isinstance(dominance, dict)
     assert dominance["cycles"] == [["a", "b", "d"]]
+
+
+def test_layered_dominance_does_not_expand_every_acyclic_path() -> None:
+    # Each tier beats the next, with all other pairs tied. No path returns upstream.
+    graph = {
+        f"{tier:02}-{i}": {f"{tier + 1:02}-{j}" for j in range(3) if tier < 19}
+        for tier in range(20)
+        for i in range(3)
+    }
+    graph["19-1"].add("17-0")
+    assert _cycles(graph) == [["17-0", f"18-{i}", "19-1"] for i in range(3)]
 
 
 def test_reject_incomplete_duplicate_or_invalid_games() -> None:

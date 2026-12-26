@@ -56,13 +56,24 @@ def _report(by_seed: dict[int, list[dict[str, float]]]) -> tuple[dict[str, objec
 def _cycles(beats: dict[str, set[str]]) -> list[list[str]]:
     """Count each directed triangle once, plus longer cycles without a decisive chord."""
     cycles = []
+    incoming: dict[str, set[str]] = {name: set() for name in beats}
+    for name, beaten in beats.items():
+        for opponent in beaten:
+            incoming[opponent].add(name)
     for first, opponents in beats.items():
-        # Start at the smallest name. A decisive chord implies a shorter cycle.
-        paths = [[first, other] for other in opponents if other > first]
+        # Only explore vertices that can return to the lexically smallest cycle member.
+        reachable = set()
+        stack = [first]
+        while stack:
+            for predecessor in incoming[stack.pop()]:
+                if predecessor > first and predecessor not in reachable:
+                    reachable.add(predecessor)
+                    stack.append(predecessor)
+        paths = [[first, other] for other in opponents & reachable]
         while paths:
             path = paths.pop()
-            for end in beats[path[-1]]:
-                if end <= first or end in path:
+            for end in beats[path[-1]] & reachable:
+                if end in path:
                     continue
                 if any(end in beats[p] or p in beats[end] for p in path[1:-1]):
                     continue

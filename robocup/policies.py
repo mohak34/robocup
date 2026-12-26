@@ -8,6 +8,8 @@ from .env import SCALE, SIGHT
 from .types import HALF_X, KICK_SPEED, REACH, Array, N
 
 Policy = Callable[[Array], Array]
+_SHOTS = tuple(np.array([HALF_X, y]) for y in (-0.91, 0.91, 0.0))
+_MATES = tuple(tuple(j for j in range(N) if j != i) for i in range(N))
 
 
 def _unit(delta: Array) -> Array:
@@ -17,8 +19,9 @@ def _unit(delta: Array) -> Array:
 def _lane(start: Array, end: Array, defenders: Array) -> float:
     """Minimum perpendicular clearance along the segment."""
     delta = end - start
-    t = np.clip(((defenders - start) @ delta) / max(delta @ delta, 1e-9), 0, 1)
-    return float(np.min(np.linalg.norm(defenders - start - t[:, None] * delta, axis=1), initial=6))
+    offset = defenders - start
+    t = np.clip((offset @ delta) / max(delta @ delta, 1e-9), 0, 1)
+    return float(np.min(np.linalg.norm(offset - t[:, None] * delta, axis=1), initial=6))
 
 
 def _shape(row: Array) -> Array:
@@ -26,18 +29,19 @@ def _shape(row: Array) -> Array:
     pos, ball = row[:2] * SCALE, row[8:10] * SCALE
     velocity = row[10:12] * KICK_SPEED
     slots = row[14:].reshape(-1, 6)
-    locations = pos + slots[:, 1:3] * SIGHT
     teammates = {
-        i: locations[j] for j, i in enumerate(k for k in range(N) if k != me) if slots[j, 0]
+        i: pos + slots[j, 1:3] * SIGHT for j, i in enumerate(_MATES[me]) if slots[j, 0]
     }
-    opponents = locations[N - 1 :][slots[N - 1 :, 0] > 0]
     distance = np.linalg.norm(ball - pos)
     intercept = ball + np.clip(distance / 6, 0, 0.45) * velocity
     action = np.zeros(4)
     if distance <= REACH and not row[4]:
-        shots = [np.array([HALF_X, y]) for y in (-0.91, 0.91, 0.0)]
-        aim = max(shots, key=lambda s: _lane(ball, s, opponents) - 0.02 * abs(s[1]))
-        clearance = _lane(ball, aim, opponents)
+        rivals = slots[N - 1 :]
+        opponents = pos + rivals[rivals[:, 0] > 0, 1:3] * SIGHT
+        aim, clearance = max(
+            ((shot, _lane(ball, shot, opponents)) for shot in _SHOTS),
+            key=lambda pair: pair[1] - 0.02 * abs(pair[0][1]),
+        )
         # Advance through a free teammate if a long shot is blocked or premature.
         for mate in sorted(teammates.values(), key=lambda v: -v[0]):
             length = np.linalg.norm(mate - ball)
@@ -78,7 +82,7 @@ def chase(obs: Array) -> Array:
         row = obs[i]
         ball = row[8:10] * SCALE
         actions[i, :2] = _unit(ball - row[:2] * SCALE)
-        actions[i, 2:] = _unit(np.array([HALF_X, 0.0]) - ball)
+        actions[i, 2:] = _unit(_SHOTS[-1] - ball)
     return actions
 
 

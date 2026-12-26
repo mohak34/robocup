@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .physics import advance
+from .physics import integrate, resolve_kick
 from .types import (
     BALL_R,
     COOLDOWN,
@@ -27,6 +27,18 @@ SCALE = np.array([HALF_X, HALF_Y])
 OBS_DIM = 14 + 6 * (2 * N - 1)
 STATE_DIM = 2 * N * 5 + 4 + 2 + 4
 PASS_WINDOW = 15
+_SIGN = np.array([1.0, -1.0])[:, None, None]
+_IDENTITY = np.eye(N)
+# Flat robot indices, friendly team first and self omitted, in observation slot order.
+_OTHERS = np.array(
+    [
+        [
+            [side * N + j for side in (team, 1 - team) for j in range(N) if (side, j) != (team, i)]
+            for i in range(N)
+        ]
+        for team in range(2)
+    ]
+)
 
 
 @dataclass(frozen=True)
@@ -87,8 +99,8 @@ def _start(rng: np.random.Generator, scenario: str, first: int) -> World:
 
 def possession(w: World) -> tuple[int, int] | None:
     """Exclusive control radius; contested and loose frames have no owner."""
-    near = np.argwhere(np.linalg.norm(w.pos - w.ball, axis=2) <= REACH)
-    return (int(near[0, 0]), int(near[0, 1])) if len(near) == 1 else None
+    near = np.flatnonzero(np.linalg.norm(w.pos - w.ball, axis=2) <= REACH)
+    return divmod(int(near[0]), N) if len(near) == 1 else None
 
 
 def pass_target(w: World, team: int, player: int, kick: Array) -> int | None:
@@ -116,9 +128,13 @@ def pass_target(w: World, team: int, player: int, kick: Array) -> int | None:
 class Match:
     def __init__(self, config: MatchConfig = MatchConfig(), seed: int = 0) -> None:
         self.config = config
-        self.reset(seed)
+        self._start_match(seed)
 
     def reset(self, seed: int) -> Array:
+        self._start_match(seed)
+        return self.observe()
+
+    def _start_match(self, seed: int) -> None:
         self.rng = np.random.default_rng(seed)
         self.world = _start(self.rng, self.config.scenario, int(self.rng.integers(2)))
         self.tick = 0
@@ -136,7 +152,6 @@ class Match:
             for _ in range(2)
         ]
         self.returns = np.zeros(2)
-        return self.observe()
 
     def _clock(self, team: int) -> tuple[float, float]:
         return (
@@ -147,38 +162,34 @@ class Match:
     def observe(self) -> Array:
         """Local observations [team, player, feature]. Hidden robot slots are all zero."""
         w = self.world
-        obs = np.zeros((2, N, OBS_DIM))
-        for team, sign in enumerate((1, -1)):
-            rows = obs[team]
-            rows[:, :2] = sign * w.pos[team] / SCALE
-            rows[:, 2:4] = sign * w.vel[team] / SPEED
-            rows[:, 4] = w.cooldown[team] / COOLDOWN
-            rows[:, 5:8] = np.eye(N)
-            rows[:, 8:10] = sign * w.ball / SCALE
-            rows[:, 10:12] = sign * w.ball_vel / KICK_SPEED
-            rows[:, 12:14] = self._clock(team)
-            for side in (team, 1 - team):
-                delta = w.pos[side][None, :, :] - w.pos[team][:, None, :]
-                visible = np.linalg.norm(delta, axis=-1) <= SIGHT
-                for player in range(N):
-                    slot = 14 if side == team else 14 + 6 * (N - 1)
-                    for other in range(N):
-                        if side == team and player == other:
-                            continue
-                        if visible[player, other]:
-                            row = rows[player, slot : slot + 6]
-                            row[0] = 1
-                            row[1:3] = sign * delta[player, other] / SIGHT
-                            row[3:5] = sign * w.vel[side, other] / SPEED
-                            row[5] = w.cooldown[side, other] / COOLDOWN
-                        slot += 6
+        obs = np.empty((2, N, OBS_DIM))
+        obs[..., :2] = _SIGN * w.pos / SCALE
+        obs[..., 2:4] = _SIGN * w.vel / SPEED
+        obs[..., 4] = w.cooldown / COOLDOWN
+        obs[..., 5:8] = _IDENTITY
+        obs[..., 8:10] = _SIGN * w.ball / SCALE
+        obs[..., 10:12] = _SIGN * w.ball_vel / KICK_SPEED
+        obs[0, :, 12:14] = self._clock(0)
+        obs[1, :, 12:14] = self._clock(1)
+
+        slots = obs[..., 14:].reshape(2, N, 2 * N - 1, 6)
+        delta = w.pos.reshape(-1, 2)[_OTHERS] - w.pos[:, :, None, :]
+        visible = np.linalg.norm(delta, axis=-1) <= SIGHT
+        sign = _SIGN[..., None]
+        slots[..., 0] = visible
+        slots[..., 1:3] = sign * delta / SIGHT
+        slots[..., 3:5] = sign * w.vel.reshape(-1, 2)[_OTHERS] / SPEED
+        slots[..., 5] = obs[..., 4].reshape(-1)[_OTHERS]
+        slots[~visible] = 0
         return obs
 
     def state(self, team: int) -> Array:
         """Centralized critic only. Friendly robots precede opponents."""
+        if team not in (0, 1):
+            raise ValueError("team must be 0 or 1")
         w = self.world
         sign = 1 - 2 * team
-        order = [team, 1 - team]
+        order = slice(None, None, sign)
         pending = np.zeros(4)
         if self.pending:
             side, passer, target, start = self.pending
@@ -218,27 +229,31 @@ class Match:
         a = np.asarray(actions, dtype=np.float64)
         if a.shape != (2, N, 4) or not np.isfinite(a).all() or np.max(np.abs(a)) > 1:
             raise ValueError("expected finite actions [2,3,4] in [-1,1]")
-        a = a * np.array([1, -1])[:, None, None]
+        a = a * _SIGN
         w = self.world
         old_x = float(w.ball[0])
-        candidates = {
-            (int(t), int(p)): pass_target(w, int(t), int(p), a[t, p, 2:])
-            for t, p in np.argwhere(np.linalg.norm(w.pos - w.ball, axis=2) <= REACH)
-        }
         self.tick += 1
         if self.pending and self.tick - self.pending[3] > PASS_WINDOW:
             self.pending = None
         events: list[Event] = []
         goal = None
-        for e in advance(w, a):
+        kick = resolve_kick(w, a[..., 2:])
+        physical = []
+        target = None
+        if kick is not None:
+            physical.append(kick)
+            t, p = kick.team, kick.player
+            # Kick resolution tolerates roundoff at REACH; pass attribution uses strict range.
+            if np.linalg.norm(w.pos[t, p] - w.ball, axis=-1) <= REACH:
+                target = pass_target(w, t, p, a[t, p, 2:])
+        integrate(w, a[..., :2], physical)
+        for e in physical:
             if e.kind in ("touch", "kick"):
                 self._receive(e.team, e.player, events)
             events.append(e)
-            if e.kind == "kick":
-                target = candidates.get((e.team, e.player))
-                if target is not None:
-                    self.pending = (e.team, e.player, target, self.tick)
-                    events.append(Event("pass_attempt", e.team, e.player, target))
+            if e.kind == "kick" and target is not None:
+                self.pending = (e.team, e.player, target, self.tick)
+                events.append(Event("pass_attempt", e.team, e.player, target))
             elif e.kind == "goal":
                 goal = e.team
         owner = possession(w) if goal is None else None

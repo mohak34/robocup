@@ -24,7 +24,10 @@ from .types import (
 _BALL = 2 * N
 _I, _J = np.triu_indices(_BALL + 1, 1)
 _GAP = np.where(_J == _BALL, ROBOT_R + BALL_R, 2 * ROBOT_R)
+_CONTACT = _GAP + 1e-10
 _LIMIT = np.array([HALF_X, HALF_Y]) - ROBOT_R
+_LOWER = -_LIMIT
+_INTERIOR = np.array([HALF_X, HALF_Y]) - np.array([ROBOT_R] * _BALL + [BALL_R])[:, None]
 _MAX_SPEED = np.array([SPEED] * _BALL + [KICK_SPEED])
 _SUBSTEPS = 10  # At most 0.10 m of relative travel per step, even on a head-on shot.
 _H = DT / _SUBSTEPS
@@ -32,13 +35,17 @@ _DRAG = exp(-0.65 * _H)
 _ACCEL = 10.0
 
 
-def _kick(world: World, kicks: Array, events: list[Event]) -> None:
-    power = np.linalg.norm(kicks, axis=-1)
+def resolve_kick(world: World, kicks: Array) -> Event | None:
+    """Advance cooldowns and fire at most one kick, before any body moves."""
     distance = np.linalg.norm(world.pos - world.ball, axis=-1)
-    ready = (world.cooldown == 0) & (distance <= REACH + 1e-12) & (power >= 0.55)
+    ready = (world.cooldown == 0) & (distance <= REACH + 1e-12)
     np.maximum(world.cooldown - 1, 0, out=world.cooldown)
     if not ready.any():
-        return
+        return None
+    power = np.linalg.norm(kicks, axis=-1)
+    ready &= power >= 0.55
+    if not ready.any():
+        return None
 
     # Closest first, then hardest. A perfect tie is a standoff, independent of array order.
     power = np.minimum(power, 1.0)
@@ -50,7 +57,8 @@ def _kick(world: World, kicks: Array, events: list[Event]) -> None:
         kick = kicks[team, player]
         world.ball_vel[:] = kick * (KICK_SPEED / max(1.0, hypot(*kick)))
         world.cooldown[team, player] = COOLDOWN
-        events.append(Event("kick", team, player))
+        return Event("kick", team, player)
+    return None
 
 
 def _boards(pos: Array, vel: Array) -> int | None:
@@ -59,7 +67,7 @@ def _boards(pos: Array, vel: Array) -> int | None:
     outside = np.abs(robots) > _LIMIT
     if outside.any():
         vel[:_BALL][outside & (robots * vel[:_BALL] > 0)] = 0
-        np.clip(robots, -_LIMIT, _LIMIT, out=robots)
+        np.clip(robots, _LOWER, _LIMIT, out=robots)
 
     ball, speed = pos[_BALL], vel[_BALL]
     x, y = ball
@@ -82,7 +90,9 @@ def _boards(pos: Array, vel: Array) -> int | None:
     return None
 
 
-def _contacts(pos: Array, vel: Array, events: list[Event], previous: set[int]) -> set[int]:
+def _contacts(
+    pos: Array, vel: Array, events: list[Event], previous: set[int], dp: Array, dv: Array
+) -> set[int]:
     """Solve all touching pairs together so a scrum has no first-mover advantage."""
     touched: set[int] = set()
     scorer = _boards(pos, vel)
@@ -91,11 +101,11 @@ def _contacts(pos: Array, vel: Array, events: list[Event], previous: set[int]) -
             break
         delta = pos[_J] - pos[_I]
         distance = np.sqrt(np.einsum("ij,ij->i", delta, delta))
-        pairs = np.flatnonzero(distance <= _GAP + 1e-10)
+        pairs = np.flatnonzero(distance <= _CONTACT)
         if not len(pairs):
             break
-        dp = np.zeros_like(pos)
-        dv = np.zeros_like(vel)
+        dp.fill(0)
+        dv.fill(0)
         for k in pairs:
             i, j = _I[k], _J[k]
             relative = vel[i] - vel[j]
@@ -134,26 +144,49 @@ def advance(world: World, actions: Array) -> list[Event]:
     Kick eligibility is sampled once at tick start. Touches mark distinct robot-ball
     contacts within this tick, including sustained contact carried into the tick.
     """
-    events: list[Event] = []
-    _kick(world, actions[..., 2:], events)
-    move = actions[..., :2]
+    kick = resolve_kick(world, actions[..., 2:])
+    events = [kick] if kick is not None else []
+    integrate(world, actions[..., :2], events)
+    return events
+
+
+def _clear_tick(pos: Array, vel: Array) -> bool:
+    # Until the first impact, each axis travels at most |v| * DT; drag only slows the ball.
+    # Require separation on at least one axis for every pair, with room for rounding.
+    travel = np.abs(vel) * DT + 1e-9
+    if not np.all(np.abs(pos) + travel < _INTERIOR):
+        return False
+    gap = np.abs(pos[_J] - pos[_I])
+    return bool(np.all(np.any(gap > _CONTACT[:, None] + travel[_I] + travel[_J], axis=1)))
+
+
+def integrate(world: World, move: Array, events: list[Event]) -> None:
+    """Integrate after kick resolution, appending any physical contacts and goal."""
     desired = move * (SPEED / np.maximum(1.0, np.linalg.norm(move, axis=-1, keepdims=True)))
     change = desired - world.vel
     world.vel += change / np.maximum(
         1.0, np.linalg.norm(change, axis=-1, keepdims=True) / (_ACCEL * DT)
     )
 
-    pos = np.vstack((world.pos.reshape(-1, 2), world.ball))
-    vel = np.vstack((world.vel.reshape(-1, 2), world.ball_vel))
-    previous: set[int] = set()
-    for _ in range(_SUBSTEPS):
-        pos += vel * _H
-        vel[_BALL] *= _DRAG
-        previous = _contacts(pos, vel, events, previous)
-        if events and events[-1].kind == "goal":
-            break
+    pos = np.empty((_BALL + 1, 2))
+    vel = np.empty_like(pos)
+    pos[:_BALL], pos[_BALL] = world.pos.reshape(-1, 2), world.ball
+    vel[:_BALL], vel[_BALL] = world.vel.reshape(-1, 2), world.ball_vel
+    if _clear_tick(pos, vel):
+        # Keep the same addition and drag sequence, even in free flight.
+        for _ in range(_SUBSTEPS):
+            pos += vel * _H
+            vel[_BALL] *= _DRAG
+    else:
+        previous: set[int] = set()
+        dp, dv = np.empty_like(pos), np.empty_like(vel)
+        for _ in range(_SUBSTEPS):
+            pos += vel * _H
+            vel[_BALL] *= _DRAG
+            previous = _contacts(pos, vel, events, previous, dp, dv)
+            if events and events[-1].kind == "goal":
+                break
     world.pos[:] = pos[:_BALL].reshape(world.pos.shape)
     world.vel[:] = vel[:_BALL].reshape(world.vel.shape)
     world.ball[:] = pos[_BALL]
     world.ball_vel[:] = vel[_BALL]
-    return events

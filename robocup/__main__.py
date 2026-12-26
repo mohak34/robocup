@@ -72,7 +72,21 @@ def main() -> None:
     test.add_argument("--policy", default="shape", help="baseline or checkpoint path")
     test.add_argument("--opponents", nargs="+", choices=BASELINES, default=["chase", "shape"])
     test.add_argument("--seeds", type=int, default=3)
-    for sub in (run, test):
+    league = commands.add_parser("league", help="run or resume a paired round robin")
+    league.add_argument(
+        "--policies",
+        nargs="+",
+        default=list(BASELINES),
+        help="baseline names or label=checkpoint.pt[@iteration]",
+    )
+    league.add_argument("--seeds", type=int, default=3, help="number of consecutive paired seeds")
+    league.add_argument("--workers", type=int, default=1)
+    league.add_argument("--out", type=Path, default=Path("runs/league"))
+    league.add_argument("--limit", type=int, help="stop after this many new games")
+    league.add_argument(
+        "--repair", action="store_true", help="rerun invalid games in a matching league"
+    )
+    for sub in (run, test, league):
         sub.add_argument("--steps", type=int, default=300)
         sub.add_argument("--seed", type=int, default=7)
         sub.add_argument("--scenario", choices=SCENARIOS, default="kickoff")
@@ -87,6 +101,19 @@ def main() -> None:
             demo(args)
         elif args.command == "inspect":
             inspect(args)
+        elif args.command == "league":
+            from .league import run_league
+
+            results = run_league(
+                args.out,
+                args.policies,
+                MatchConfig(args.steps, args.scenario),
+                range(args.seed, args.seed + args.seeds),
+                workers=args.workers,
+                limit=args.limit,
+                repair=args.repair,
+            )
+            print(json.dumps(results, indent=2, sort_keys=True, allow_nan=False))
         else:
             results = evaluate(
                 resolve(args.policy),
@@ -97,6 +124,8 @@ def main() -> None:
             print(json.dumps(results, indent=2))
     except (ValueError, OSError, ImportError) as error:
         parser.error(str(error))
+    except KeyboardInterrupt:
+        parser.exit(130, "Interrupted. Rerun the same league command to resume committed games.\n")
 
 
 if __name__ == "__main__":

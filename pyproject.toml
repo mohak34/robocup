@@ -1,0 +1,19 @@
+[project]
+name = "robocup"
+version = "0.1.0"
+description = "Deterministic robot football for multi-agent reinforcement learning"
+requires-python = ">=3.11"
+dependencies = ["numpy>=2.0,<3"]
+
+[project.optional-dependencies]
+rl = ["torch>=2.6,<3"]
+
+[dependency-groups]
+dev = ["ruff", "ty", "pytest>=8"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

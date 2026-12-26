@@ -1,0 +1,26 @@
+seed = 42
+hidden = 128
+matches = 4
+learning_rate = 0.0003
+gamma = 0.99
+lam = 0.95
+snapshot_every = 5
+pool_size = 8
+self_play = 0.7
+eval_every = 10
+eval_seed = 1000000
+eval_pairs = 3
+
+[match]
+steps = 300
+scenario = "kickoff"
+progress = 0.08
+pass_bonus = 0.02
+
+[ppo]
+epochs = 4
+minibatch_size = 64
+clip = 0.2
+entropy_coef = 0.01
+value_coef = 0.5
+max_grad_norm = 0.5

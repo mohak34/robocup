@@ -1,0 +1,272 @@
+"""CPU MAPPO with complete-match rollouts and a bounded frozen opponent pool."""
+
+import argparse
+import json
+import math
+import random
+import tomllib
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Self
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from .env import OBS_DIM, STATE_DIM, Match, MatchConfig
+from .evaluation import evaluate, summarize
+from .mappo import ActorCritic, PPOConfig, gae, update
+from .policies import BASELINES, Policy
+from .types import Array
+
+
+@dataclass(frozen=True)
+class Config:
+    match: MatchConfig = field(default_factory=MatchConfig)
+    ppo: PPOConfig = field(default_factory=PPOConfig)
+    seed: int = 42
+    hidden: int = 128
+    matches: int = 4
+    learning_rate: float = 0.0003
+    gamma: float = 0.99
+    lam: float = 0.95
+    snapshot_every: int = 5
+    pool_size: int = 8
+    self_play: float = 0.7
+    eval_every: int = 10
+    eval_seed: int = 1000000
+    eval_pairs: int = 3
+
+    def __post_init__(self) -> None:
+        for i in (
+            self.hidden,
+            self.matches,
+            self.snapshot_every,
+            self.pool_size,
+            self.eval_every,
+            self.eval_pairs,
+            self.ppo.epochs,
+            self.ppo.minibatch_size,
+        ):
+            if type(i) is not int or i < 1:
+                raise ValueError("sizes, counts and periods must be positive integers")
+        if not 0 <= self.seed < self.eval_seed < 2**63 or self.matches * self.match.steps < 2:
+            raise ValueError("invalid seed range or fewer than two rollout steps")
+        for x in (self.self_play, self.gamma, self.lam):
+            if not 0 <= x <= 1:
+                raise ValueError("self_play, gamma and lam must be in [0, 1]")
+        for x in (self.learning_rate, self.ppo.max_grad_norm, self.ppo.clip):
+            if not math.isfinite(x) or x <= 0:
+                raise ValueError("learning rate, clip and max gradient norm must be positive")
+        for x in (self.ppo.entropy_coef, self.ppo.value_coef):
+            if not math.isfinite(x) or x < 0:
+                raise ValueError("invalid loss coefficient")
+
+    @classmethod
+    def parse(cls, data: dict) -> Self:
+        fields = data.copy()
+        return cls(
+            match=MatchConfig(**fields.pop("match", {})),
+            ppo=PPOConfig(**fields.pop("ppo", {})),
+            **fields,
+        )
+
+
+def inference(model: ActorCritic) -> Policy:
+    @torch.no_grad()
+    def policy(obs: Array) -> Array:
+        action, _, _ = model.act(torch.as_tensor(obs, dtype=torch.float32), deterministic=True)
+        return action.numpy().astype(np.float64)
+
+    return policy
+
+
+def _checkpoint(path: Path) -> dict:
+    data = torch.load(path, map_location="cpu", weights_only=True)
+    if data.get("version") != 1:
+        raise ValueError("unsupported checkpoint")
+    return data
+
+
+def load_policy(path: Path) -> Policy:
+    data = _checkpoint(path)
+    model = ActorCritic(OBS_DIM, STATE_DIM, data["config"]["hidden"])
+    model.load_state_dict(data["model"])
+    return inference(model.eval().requires_grad_(False))
+
+
+@dataclass
+class Batch:
+    obs: Tensor
+    states: Tensor
+    raw: Tensor
+    log_probs: Tensor
+    values: Tensor
+    advantages: Tensor
+    returns: Tensor
+
+
+class Trainer:
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        torch.manual_seed(config.seed)
+        self.rng = random.Random(config.seed)
+        self.model = ActorCritic(OBS_DIM, STATE_DIM, config.hidden)
+        self.optimizer = torch.optim.Adam(self.model.parameters(), lr=config.learning_rate)
+        self.iteration = 0
+        self.pool: list[tuple[int, ActorCritic]] = []
+        self.freeze()
+
+    def freeze(self) -> None:
+        snapshot = deepcopy(self.model).eval().requires_grad_(False)
+        self.pool.append((self.iteration, snapshot))
+        self.pool = self.pool[-self.config.pool_size :]
+
+    def opponent(self) -> tuple[str, Policy]:
+        if self.rng.random() < self.config.self_play:
+            index, model = self.rng.choice(self.pool)
+            return f"snapshot-{index}", inference(model)
+        name = self.rng.choice(("shape", "chase"))
+        return name, BASELINES[name]
+
+    @torch.no_grad()
+    def collect(self) -> tuple[Batch, list[dict[str, float]], list[str]]:
+        c = self.config
+        observations, states, raw, logs, rewards, dones = [], [], [], [], [], []
+        rows, opponents = [], []
+        for i in range(c.matches):
+            side = (self.iteration * c.matches + i) % 2
+            game = Match(c.match, self.rng.randrange(c.eval_seed))
+            name, other = self.opponent()
+            opponents.append(name)
+            for _ in range(c.match.steps):
+                obs = game.observe()
+                local = torch.as_tensor(obs[side], dtype=torch.float32)
+                observations.append(local)
+                states.append(game.state(side))
+                actions, latent, log_prob = self.model.act(local)
+                pair = [actions.numpy(), other(obs[1 - side])]
+                result = game.step(np.stack(pair[::-1] if side else pair))
+                raw.append(latent)
+                logs.append(log_prob)
+                rewards.append(float(result.rewards[side]))
+                dones.append(result.done)
+            rows.append(game.metrics(side))
+        shared = torch.as_tensor(np.stack(states), dtype=torch.float32)
+        values = self.model.value(shared)
+        advantages, returns = gae(
+            torch.tensor(rewards), values, torch.tensor(dones), torch.zeros(()), c.gamma, c.lam
+        )
+        return (
+            Batch(
+                torch.stack(observations),
+                shared,
+                torch.stack(raw),
+                torch.stack(logs),
+                values,
+                advantages,
+                returns,
+            ),
+            rows,
+            opponents,
+        )
+
+    def train_iteration(self) -> dict[str, object]:
+        batch, rows, opponents = self.collect()
+        stats = update(
+            self.model,
+            self.optimizer,
+            batch.obs,
+            batch.states,
+            batch.raw,
+            batch.log_probs,
+            batch.values,
+            batch.advantages,
+            batch.returns,
+            self.config.ppo,
+        )
+        self.iteration += 1
+        c = self.config
+        if self.iteration % c.snapshot_every == 0:
+            self.freeze()
+        report: dict[str, object] = {
+            "iteration": self.iteration,
+            "steps": self.iteration * c.match.steps * c.matches,
+            "opponents": opponents,
+            "rollout": summarize(rows),
+            "ppo": stats,
+        }
+        if self.iteration % c.eval_every == 0:
+            seeds = range(c.eval_seed, c.eval_seed + c.eval_pairs)
+            report["evaluation"] = evaluate(inference(self.model), c.match, seeds)
+        return report
+
+    def save(self, path: Path) -> None:
+        """Save at an iteration boundary, when there are no live matches."""
+        data = {
+            "version": 1,
+            "config": asdict(self.config),
+            "iteration": self.iteration,
+            "model": self.model.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "pool": [(i, m.state_dict()) for i, m in self.pool],
+            "random": self.rng.getstate(),
+            "torch_rng": torch.get_rng_state(),
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            temp = Path(tmp.name)
+        try:
+            torch.save(data, temp)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    @classmethod
+    def restore(cls, path: Path) -> Self:
+        data = _checkpoint(path)
+        trainer = cls(Config.parse(data["config"]))
+        trainer.iteration = data["iteration"]
+        trainer.model.load_state_dict(data["model"])
+        trainer.optimizer.load_state_dict(data["optimizer"])
+        trainer.pool.clear()
+        for index, state in data["pool"]:
+            frozen = deepcopy(trainer.model).eval().requires_grad_(False)
+            frozen.load_state_dict(state)
+            trainer.pool.append((index, frozen))
+        trainer.rng.setstate(data["random"])
+        torch.set_rng_state(data["torch_rng"])
+        return trainer
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--config", type=Path)
+    source.add_argument("--resume", type=Path)
+    parser.add_argument("--until", type=int, required=True, help="total completed iterations")
+    parser.add_argument("--out", type=Path, help="checkpoint path (defaults to resume path)")
+    args = parser.parse_args()
+    torch.set_num_threads(1)
+    path: Path = args.out or args.resume
+    if not path:
+        parser.error("--out required for new run")
+    if path.exists() and path != args.resume:
+        parser.error("checkpoint already exists; use --resume or another --out")
+    if args.resume:
+        trainer = Trainer.restore(args.resume)
+    else:
+        with args.config.open("rb") as stream:
+            trainer = Trainer(Config.parse(tomllib.load(stream)))
+    if args.until <= trainer.iteration:
+        parser.error("--until must exceed current iteration")
+    while trainer.iteration < args.until:
+        report = trainer.train_iteration()
+        trainer.save(path)
+        print(json.dumps(report, allow_nan=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -20,7 +20,7 @@ from .evaluation import evaluate, summarize
 from .mappo import ActorCritic, PPOConfig, gae, update
 from .policies import BASELINES, Policy
 from .sampling import Sampling, SnapshotSampler
-from .types import Array
+from .types import Array, N
 
 
 @dataclass(frozen=True)
@@ -54,7 +54,12 @@ class Config:
         ):
             if type(i) is not int or i < 1:
                 raise ValueError("sizes, counts and periods must be positive integers")
-        if not 0 <= self.seed < self.eval_seed < 2**63 or self.matches * self.match.steps < 2:
+        if (
+            type(self.seed) is not int
+            or type(self.eval_seed) is not int
+            or not 0 <= self.seed < self.eval_seed < 2**63
+            or self.matches * self.match.steps < 2
+        ):
             raise ValueError("invalid seed range or fewer than two rollout steps")
         if self.sampling not in ("uniform", "performance"):
             raise ValueError("sampling must be uniform or performance")
@@ -79,9 +84,11 @@ class Config:
 
 
 def inference(model: ActorCritic) -> Policy:
-    @torch.no_grad()
+    actor = model.actor
+
+    @torch.inference_mode()
     def policy(obs: Array) -> Array:
-        action, _, _ = model.act(torch.as_tensor(obs, dtype=torch.float32), deterministic=True)
+        action = actor(torch.as_tensor(obs, dtype=torch.float32)).tanh()
         return action.numpy().astype(np.float64)
 
     return policy
@@ -161,7 +168,18 @@ class Trainer:
     @torch.no_grad()
     def collect(self) -> tuple[Batch, list[dict[str, float]], list[str]]:
         c = self.config
-        observations, states, raw, logs, rewards, dones = [], [], [], [], [], []
+        length = c.match.steps
+        steps = c.matches * length
+        # Match-major storage: each CPU tensor owns its rollout, including after the next collect.
+        observations = torch.empty((steps, N, OBS_DIM), dtype=torch.float32)
+        states = torch.empty((steps, STATE_DIM), dtype=torch.float32)
+        raw = torch.empty((steps, N, 4), dtype=torch.float32)
+        logs = torch.empty((steps, N), dtype=torch.float32)
+        rewards = torch.empty((c.matches, length), dtype=torch.float32)
+        dones = torch.empty((c.matches, length), dtype=torch.bool)
+        local, shared = observations.numpy(), states.numpy()
+        reward_rows, done_rows = rewards.numpy(), dones.numpy()
+        pair = np.empty((2, N, 4), dtype=np.float64)
         rows, opponents = [], []
         for i in range(c.matches):
             side = (self.iteration * c.matches + i) % 2
@@ -169,37 +187,47 @@ class Trainer:
             game = Match(c.match, seed)
             name, other = self.opponent()
             opponents.append(name)
-            for _ in range(c.match.steps):
+            # Keep the sampling order: performance weights change after every completed match.
+            for tick in range(length):
+                t = i * length + tick
                 obs = game.observe()
-                local = torch.as_tensor(obs[side], dtype=torch.float32)
-                observations.append(local)
-                states.append(game.state(side))
-                actions, latent, log_prob = self.model.act(local)
-                pair = [actions.numpy(), other(obs[1 - side])]
-                result = game.step(np.stack(pair[::-1] if side else pair))
-                raw.append(latent)
-                logs.append(log_prob)
-                rewards.append(float(result.rewards[side]))
-                dones.append(result.done)
+                local[t] = obs[side]
+                shared[t] = game.state(side)
+                actions, latent, log_prob = self.model.act(observations[t])
+                opponent_actions = other(obs[1 - side])
+                if actions.shape != (N, 4) or opponent_actions.shape != (N, 4):
+                    raise ValueError("both policies must return [3,4] actions")
+                pair[side] = actions.numpy()
+                pair[1 - side] = opponent_actions
+                result = game.step(pair)
+                raw[t] = latent
+                logs[t] = log_prob
+                reward_rows[i, tick] = result.rewards[side]
+                done_rows[i, tick] = result.done
             row = game.metrics(side)
             rows.append(row)
             self.sampler.record(
-                name, seed=seed, done=dones[-1], goal_difference=row["goal_difference"]
+                name, seed=seed, done=bool(done_rows[i, -1]), goal_difference=row["goal_difference"]
             )
-        shared = torch.as_tensor(np.stack(states), dtype=torch.float32)
-        values = self.model.value(shared)
+        values = self.model.value(states)
+        # Trace one column per complete match, then restore the actor's flattened row order.
         advantages, returns = gae(
-            torch.tensor(rewards), values, torch.tensor(dones), torch.zeros(()), c.gamma, c.lam
+            rewards.T,
+            values.view(c.matches, length).T,
+            dones.T,
+            values.new_zeros((c.matches,)),
+            c.gamma,
+            c.lam,
         )
         return (
             Batch(
-                torch.stack(observations),
-                shared,
-                torch.stack(raw),
-                torch.stack(logs),
+                observations,
+                states,
+                raw,
+                logs,
                 values,
-                advantages,
-                returns,
+                advantages.T.reshape(-1),
+                returns.T.reshape(-1),
             ),
             rows,
             opponents,
@@ -219,6 +247,7 @@ class Trainer:
             batch.returns,
             self.config.ppo,
         )
+        del batch
         self.iteration += 1
         c = self.config
         if self.iteration % c.snapshot_every == 0:

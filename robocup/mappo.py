@@ -64,16 +64,22 @@ class ActorCritic(nn.Module):
 def gae(
     rewards: Tensor, values: Tensor, dones: Tensor, bootstrap: Tensor, gamma: float, lam: float
 ) -> tuple[Tensor, Tensor]:
-    """A done at t cuts both the bootstrap and the advantage trace after t."""
+    """Time-major, optionally batched. Done cuts both bootstrap and trace at that tick."""
+    if rewards.shape != values.shape or dones.shape != values.shape or not values.ndim:
+        raise ValueError("rewards, values and dones must share a time-major shape")
+    if not len(values) or bootstrap.shape != values.shape[1:]:
+        raise ValueError("expected one bootstrap value per trajectory")
+    terminal = dones.bool()
+    discounts = gamma * ~terminal
+    following = torch.cat((values[1:], bootstrap.unsqueeze(0)), dim=0)
+    following.masked_fill_(terminal, 0)
+    deltas = rewards + discounts * following - values
+    decay = discounts * lam
     advantages = torch.empty_like(values)
     trace = torch.zeros_like(bootstrap)
-    next_value = bootstrap
-    discounts = gamma * dones.logical_not()
     for t in reversed(range(len(values))):
-        delta = rewards[t] + discounts[t] * next_value - values[t]
-        trace = delta + discounts[t] * lam * trace
+        trace = deltas[t] + decay[t] * trace.masked_fill(terminal[t], 0)
         advantages[t] = trace
-        next_value = values[t]
     return advantages, advantages + values
 
 
@@ -126,28 +132,47 @@ def update(
     steps = len(obs)
     if not steps or config.epochs < 1 or config.minibatch_size < 1:
         raise ValueError("Rollout length, epochs and minibatch_size must be positive")
+    if (
+        obs.ndim != 3
+        or states.ndim != 2
+        or len(states) != steps
+        or raw.shape != (*obs.shape[:2], 4)
+        or log_probs.shape != obs.shape[:2]
+        or any(t.shape != (steps,) for t in (values, advantages, returns))
+    ):
+        raise ValueError("expected team observations, per-player actions and one value per tick")
+    # The behavior policy and targets are constants across every epoch.
+    obs, states, raw = obs.detach(), states.detach(), raw.detach()
+    log_probs, values = log_probs.detach(), values.detach()
+    advantages, returns = advantages.detach(), returns.detach()
     advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
+    params = list(model.parameters())
     totals: dict[str, Tensor] = {}
     for _ in range(config.epochs):
         order = torch.randperm(steps, device=obs.device)
         for idx in order.split(config.minibatch_size):
-            new_log_probs, entropy = model.evaluate(obs[idx], raw[idx].detach())
+            optimizer.zero_grad(set_to_none=True)
+            new_log_probs, entropy = model.evaluate(obs[idx], raw[idx])
             loss, metrics = ppo_loss(
                 new_log_probs,
-                log_probs[idx].detach(),
+                log_probs[idx],
                 model.value(states[idx]),
-                values[idx].detach(),
+                values[idx],
                 advantages[idx],
                 returns[idx],
                 entropy,
                 config,
             )
-            optimizer.zero_grad(set_to_none=True)
+            if not torch.isfinite(loss) or not torch.isfinite(metrics["approx_kl"]):
+                raise FloatingPointError("non-finite PPO loss or likelihood ratio")
             loss.backward()
             metrics["grad_norm"] = nn.utils.clip_grad_norm_(
-                model.parameters(), config.max_grad_norm, error_if_nonfinite=True
+                params, config.max_grad_norm, error_if_nonfinite=True
             )
             optimizer.step()
             for key, metric in metrics.items():
-                totals[key] = totals.get(key, 0) + metric * len(idx)
+                if key not in totals:
+                    totals[key] = torch.zeros_like(metric)
+                totals[key].add_(metric.detach() * len(idx))
+    optimizer.zero_grad(set_to_none=True)
     return {key: float(total) / (steps * config.epochs) for key, total in totals.items()}

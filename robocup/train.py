@@ -89,8 +89,21 @@ def inference(model: ActorCritic) -> Policy:
 
 def _checkpoint(path: Path) -> dict:
     data = torch.load(path, map_location="cpu", weights_only=True)
-    if data.get("version") != 1:
+    if not isinstance(data, dict) or data.get("version") != 1:
         raise ValueError("unsupported checkpoint")
+    # Validate dimensions before constructing a network from serialized metadata.
+    try:
+        width = data["config"]["hidden"]
+        if type(width) is not int or width < 1:
+            raise ValueError("invalid checkpoint width")
+        for state in [data["model"], *(state for _, state in data["pool"])]:
+            for branch, size in (("actor", OBS_DIM), ("critic", STATE_DIM)):
+                if state[f"{branch}.0.weight"].shape != (width, size) or state[
+                    f"{branch}.2.weight"
+                ].shape != (width, width):
+                    raise ValueError("checkpoint width disagrees with model tensors")
+    except (TypeError, AttributeError, KeyError) as exc:
+        raise ValueError("invalid checkpoint structure") from exc
     return data
 
 

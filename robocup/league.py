@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import os
 import platform
+import stat
 from collections.abc import Generator, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import contextmanager
@@ -17,7 +18,7 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 
 from .entrants import Entrant, identify, resolve_entrant, source_digest
-from .env import Match, MatchConfig
+from .env import Match, MatchConfig, possession
 from .evaluation import record_match
 from .replay import encode_replay, load_replay
 from .standings import GameResult, standings
@@ -51,6 +52,14 @@ def _json(data: object) -> bytes:
     return (json.dumps(data, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
 
 
+def _sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _commit(path: Path, data: bytes) -> None:
     with NamedTemporaryFile(dir=path.parent, delete=False, prefix=".pending-") as tmp:
         pending = Path(tmp.name)
@@ -60,6 +69,7 @@ def _commit(path: Path, data: bytes) -> None:
             os.fsync(tmp.fileno())
             tmp.close()
             pending.replace(path)
+            _sync_directory(path.parent)
         finally:
             pending.unlink(missing_ok=True)
 
@@ -89,7 +99,11 @@ def _prepare(out: Path, manifest: bytes) -> None:
         raise ValueError("refusing nonempty league directory without a manifest")
     else:
         _commit(path, manifest)
-    (out / "games").mkdir(exist_ok=True)
+    games = out / "games"
+    if games.is_symlink():
+        raise ValueError("games must be a local directory")
+    games.mkdir(exist_ok=True)
+    _sync_directory(out)
 
 
 # Each spawned worker checks the network it actually loaded, then reuses that frozen copy.
@@ -105,6 +119,8 @@ def _play(fixture: Fixture) -> tuple[GameResult, bytes]:
 
 
 def _read(path: Path, fixture: Fixture) -> GameResult:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise OSError(f"expected regular replay file: {path}")
     frames, metadata = load_replay(path, require_checksum=True)
     metrics = metadata.pop("metrics", None)
     if metadata != fixture.metadata():
@@ -115,17 +131,28 @@ def _read(path: Path, fixture: Fixture) -> GameResult:
         or frames[-1].step != fixture.config.steps
     ):
         raise ValueError("incomplete trajectory")
-    if not isinstance(metrics, list) or len(metrics) != 2:
-        raise ValueError("missing metrics")
-    for side, row in enumerate(metrics):
-        if (
-            not isinstance(row, dict)
-            or row.get("goals") != frames[-1].score[side]
-            or row.get("conceded") != frames[-1].score[1 - side]
-            or any(type(x) not in (float, int) or not np.isfinite(x) for x in row.values())
-        ):
-            raise ValueError("invalid metrics")
-    return GameResult(fixture.home.name, fixture.away.name, fixture.seed, (metrics[0], metrics[1]))
+    audit = Match(fixture.config, fixture.seed)
+    first = frames[0]
+    if (
+        first.pos != audit.world.pos.tolist()
+        or first.ball != audit.world.ball.tolist()
+        or first.score != [0, 0]
+        or first.events
+        or first.owner != possession(audit.world)
+    ):
+        raise ValueError("wrong initial world")
+    previous_x = first.ball[0]
+    for frame in frames[1:]:
+        audit.tick = frame.step
+        audit.account(frame.events, frame.owner, frame.ball[0] - previous_x)
+        if audit.score != frame.score:
+            raise ValueError(f"inconsistent score at tick {frame.step}")
+        # Goals cut to a fresh kickoff at the origin.
+        previous_x = 0.0 if any(e.kind == "goal" for e in frame.events) else frame.ball[0]
+    expected = audit.metrics(0), audit.metrics(1)
+    if _json(metrics) != _json(expected):
+        raise ValueError("metrics disagree with trajectory")
+    return GameResult(fixture.home.name, fixture.away.name, fixture.seed, expected)
 
 
 def _init_worker(has_network: bool) -> None:
@@ -137,14 +164,20 @@ def _init_worker(has_network: bool) -> None:
 
 def _run(out: Path, jobs: list[Fixture], workers: int) -> Iterator[GameResult]:
     active: Fixture | None = None
+    has_network = any(f.home.path or f.away.path for f in jobs)
+    threads = None
     try:
         if workers == 1:
+            if has_network:
+                import torch
+
+                threads = torch.get_num_threads()
+                torch.set_num_threads(1)
             for active in jobs:
                 result, payload = _play(active)
                 _commit(out / active.path, payload)
                 yield result
             return
-        has_network = any(f.home.path or f.away.path for f in jobs)
         with ProcessPoolExecutor(
             max_workers=min(workers, len(jobs)),
             mp_context=multiprocessing.get_context("spawn"),
@@ -169,6 +202,10 @@ def _run(out: Path, jobs: list[Fixture], workers: int) -> Iterator[GameResult]:
         raise ValueError(f"league failed at {where}: {exc}; rerun to resume") from exc
     finally:
         _policy.cache_clear()
+        if threads is not None:
+            import torch
+
+            torch.set_num_threads(threads)
 
 
 def run_league(
@@ -214,22 +251,28 @@ def run_league(
         for home, away in permutations(roster, 2)
     ]
     with _exclusive(out):
-        _prepare(out, contents)
         report_path = out / "report.json"
+        _prepare(out, contents)
         rows, todo = [], []
-        for fixture in schedule:
-            path = out / fixture.path
-            if path.exists():
+        try:
+            for fixture in schedule:
+                path = out / fixture.path
                 try:
                     rows.append(_read(path, fixture))
                     continue
-                except ValueError as exc:
+                except FileNotFoundError:
+                    pass
+                except (ValueError, OverflowError, RecursionError) as exc:
                     if not repair:
-                        report_path.unlink(missing_ok=True)
                         raise ValueError(f"invalid {path}: {exc}; use --repair to replay") from exc
-            todo.append(fixture)
+                todo.append(fixture)
+        except (ValueError, OSError):
+            report_path.unlink(missing_ok=True)
+            _sync_directory(out)
+            raise
         if todo:
             report_path.unlink(missing_ok=True)
+            _sync_directory(out)
             rows.extend(_run(out, todo[:limit], workers))
         progress: dict[str, object] = {
             "league": league_id,

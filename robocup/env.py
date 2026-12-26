@@ -244,23 +244,34 @@ class Match:
         owner = possession(w) if goal is None else None
         if owner:
             self._receive(*owner, events)
-            self.counts[owner[0]]["possession"] += 1
-        reward = self.config.progress * (w.ball[0] - old_x) / (2 * HALF_X)
-        for e in events:
-            if e.kind in self.counts[e.team]:
-                self.counts[e.team][e.kind] += 1
-            if e.kind == "pass_complete":
-                reward += (1 - 2 * e.team) * self.config.pass_bonus
+        rewards = self.account(events, owner, float(w.ball[0]) - old_x)
         done = self.tick == self.config.steps
         if goal is not None:
-            self.score[goal] += 1
-            reward += 1 - 2 * goal
             self.pending = None
             if not done:
                 self.world = _start(self.rng, "kickoff", 1 - goal)
+        return Transition(rewards, done, events, owner, w)
+
+    def account(
+        self, events: list[Event], owner: tuple[int, int] | None, displacement: float
+    ) -> Array:
+        """Apply one tick of scoring and diagnostics, also used to audit stored trajectories."""
+        if owner:
+            self.counts[owner[0]]["possession"] += 1
+        reward = self.config.progress * displacement / (2 * HALF_X)
+        for e in events:
+            if e.kind == "goal":
+                self.score[e.team] += 1
+                reward += 1 - 2 * e.team
+            elif e.kind in self.counts[e.team] and e.kind != "possession":
+                self.counts[e.team][e.kind] += 1
+                if e.kind == "pass_complete":
+                    reward += (1 - 2 * e.team) * self.config.pass_bonus
+            else:
+                raise ValueError(f"unexpected event: {e.kind}")
         rewards = np.array([reward, -reward])
         self.returns += rewards
-        return Transition(rewards, done, events, owner, w)
+        return rewards
 
     def metrics(self, team: int) -> dict[str, float]:
         c = self.counts[team]

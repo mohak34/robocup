@@ -6,7 +6,7 @@ import pytest
 from robocup import league
 from robocup.env import MatchConfig
 from robocup.league import run_league
-from robocup.replay import load_replay
+from robocup.replay import encode_replay, load_replay
 
 PLAYERS = ["shape", "chase", "idle"]
 CONFIG = MatchConfig(steps=5, scenario="breakaway")
@@ -49,6 +49,14 @@ def test_damage_wrong_fixture_and_manifest_mismatch(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="checksum"):
         run()
     assert not (tmp_path / "report.json").exists()
+    a.write_bytes(intact)
+    frames, metadata = load_replay(a)
+    metrics = metadata["metrics"]
+    assert isinstance(metrics, list)
+    metrics[0]["win"] = 1 - metrics[0]["win"]
+    a.write_bytes(encode_replay(frames, metadata, checksum=True))
+    with pytest.raises(ValueError, match="metrics disagree"):
+        run()
     a.write_bytes(b.read_bytes())
     with pytest.raises(ValueError, match="fixture identity"):
         run()
@@ -57,6 +65,11 @@ def test_damage_wrong_fixture_and_manifest_mismatch(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="manifest mismatch"):
         run_league(tmp_path, PLAYERS[:2], MatchConfig(steps=6), [8], repair=True)
     assert run() == before
+    a.rename(tmp_path / "backup")
+    a.mkdir()
+    with pytest.raises(OSError, match="regular replay"):
+        run(repair=True)
+    assert not (tmp_path / "report.json").exists()
 
 
 def test_failed_commit_leaves_only_completed_games(
@@ -104,9 +117,17 @@ def test_network_identity_and_frozen_selector(tmp_path: Path) -> None:
     rng = torch.get_rng_state()
     first = run_league(out, [f"net={checkpoint}@0", "shape"], CONFIG, [3])
     assert first == run_league(out, [f"net={copy}", "shape"], CONFIG, [3])
+    parallel = tmp_path / "parallel"
+    assert first == run_league(parallel, [f"net={copy}", "shape"], CONFIG, [3], workers=2)
+    assert artifacts(out) == artifacts(parallel)
     assert torch.equal(torch.get_rng_state(), rng)
     Trainer(Config(hidden=8, seed=43)).save(copy)
     with pytest.raises(ValueError, match="manifest mismatch"):
+        run_league(out, [f"net={copy}", "shape"], CONFIG, [3])
+    data = torch.load(copy, map_location="cpu", weights_only=True)
+    data["config"]["hidden"] = 9
+    torch.save(data, copy)
+    with pytest.raises(ValueError, match="width disagrees"):
         run_league(out, [f"net={copy}", "shape"], CONFIG, [3])
     copy.write_bytes(b"invalid checkpoint")
     with pytest.raises(ValueError, match="cannot load checkpoint"):

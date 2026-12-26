@@ -11,6 +11,14 @@ rl = ["torch>=2.6,<3"]
 [dependency-groups]
 dev = ["ruff", "ty", "pytest>=8"]
 
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
+
 [tool.ruff]
 line-length = 100
 

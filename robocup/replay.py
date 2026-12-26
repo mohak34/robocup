@@ -1,5 +1,6 @@
 """Portable match recordings and standalone SVG plots. No simulator needed for playback."""
 
+import hashlib
 import json
 import math
 from dataclasses import asdict, dataclass
@@ -60,13 +61,32 @@ def _validate(frames: list[Frame]) -> None:
                 raise ValueError("Invalid replay event")
 
 
-def save_replay(path: Path, frames: list[Frame], metadata: dict[str, object]) -> None:
+def encode_replay(
+    frames: list[Frame], metadata: dict[str, object], *, checksum: bool = False
+) -> bytes:
     _validate(frames)
-    data = {"version": VERSION, "metadata": metadata, "frames": [asdict(f) for f in frames]}
-    path.write_text(json.dumps(data, allow_nan=False, separators=(",", ":")), encoding="utf-8")
+    data: dict[str, object] = {
+        "version": VERSION,
+        "metadata": metadata,
+        "frames": [asdict(f) for f in frames],
+    }
+    if checksum:
+        data["sha256"] = _digest(data)
+    return json.dumps(data, allow_nan=False, separators=(",", ":")).encode()
 
 
-def load_replay(path: Path) -> tuple[list[Frame], dict[str, object]]:
+def _digest(data: dict[str, object]) -> str:
+    canonical = json.dumps(data, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def save_replay(path: Path, frames: list[Frame], metadata: dict[str, object]) -> None:
+    path.write_bytes(encode_replay(frames, metadata))
+
+
+def load_replay(
+    path: Path, *, require_checksum: bool = False
+) -> tuple[list[Frame], dict[str, object]]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if (
         not isinstance(data, dict)
@@ -74,6 +94,10 @@ def load_replay(path: Path) -> tuple[list[Frame], dict[str, object]]:
         or data["version"] != VERSION
     ):
         raise ValueError("Unsupported replay version")
+    if require_checksum or "sha256" in data:
+        expected = data.pop("sha256", None)
+        if expected != _digest(data):
+            raise ValueError("Replay checksum mismatch")
     frames = []
     try:
         if not isinstance(data["metadata"], dict) or not isinstance(data["frames"], list):

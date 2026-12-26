@@ -4,8 +4,9 @@ from collections.abc import Callable, Iterable
 
 import numpy as np
 
-from .env import Match, MatchConfig, Transition
+from .env import Match, MatchConfig, Transition, possession
 from .policies import BASELINES, Policy
+from .replay import Frame
 
 
 def play(
@@ -19,6 +20,30 @@ def play(
         result = game.step(np.stack([home(obs[0]), away(obs[1])]))
         if record:
             record(game, result)
+
+
+def record_match(game: Match, home: Policy, away: Policy) -> list[Frame]:
+    """Copy the live world each tick, including the scoring frame before any restart."""
+    w = game.world
+    frames = [
+        Frame(game.tick, w.pos.tolist(), w.ball.tolist(), game.score.copy(), [], possession(w))
+    ]
+
+    def record(game: Match, result: Transition) -> None:
+        w = result.world
+        frames.append(
+            Frame(
+                game.tick,
+                w.pos.tolist(),
+                w.ball.tolist(),
+                game.score.copy(),
+                result.events,
+                result.owner,
+            )
+        )
+
+    play(game, home, away, record)
+    return frames
 
 
 def summarize(rows: list[dict[str, float]]) -> dict[str, float]:

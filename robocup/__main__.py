@@ -5,10 +5,10 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from .env import SCENARIOS, Match, MatchConfig, Transition, possession
-from .evaluation import evaluate, play
+from .env import SCENARIOS, Match, MatchConfig
+from .evaluation import evaluate, record_match
 from .policies import BASELINES, Policy
-from .replay import Frame, load_replay, save_replay, write_svg
+from .replay import load_replay, save_replay, write_svg
 from .types import DT
 
 
@@ -25,23 +25,7 @@ def resolve(name: str) -> Policy:
 def demo(args: argparse.Namespace) -> None:
     config = MatchConfig(args.steps, args.scenario)
     game = Match(config, args.seed)
-    w = game.world
-    frames = [Frame(0, w.pos.tolist(), w.ball.tolist(), game.score.copy(), [], possession(w))]
-
-    def record(game: Match, result: Transition) -> None:
-        w = result.world
-        frames.append(
-            Frame(
-                game.tick,
-                w.pos.tolist(),
-                w.ball.tolist(),
-                game.score.copy(),
-                result.events,
-                result.owner,
-            )
-        )
-
-    play(game, resolve(args.home), resolve(args.away), record)
+    frames = record_match(game, resolve(args.home), resolve(args.away))
     metadata = {
         "seed": args.seed,
         "config": asdict(config),

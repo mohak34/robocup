@@ -1,0 +1,21 @@
+{
+  "config": {
+    "pass_bonus": 0.02,
+    "progress": 0.08,
+    "scenario": "kickoff",
+    "steps": 70
+  },
+  "engine": "38ba1ea2233eba0f06ecd3ae1371ff426bd8a8808566e882e22f79d41d28b8f8",
+  "numpy": "2.5.5",
+  "policies": {
+    "chase": "10cab114851753e7d5b5c25689e86d1fa034100abb98291bbd7259a8a7caa547",
+    "idle": "082f6fdcfea869a66765f392cbc66dfd790bb8aaf2a0a1cfa423acaa0cd3855c",
+    "shape": "07616f822675270fd06367f906969cc3b884d8a811bcdefab3600788ccb18f5e"
+  },
+  "python": "3.12.3",
+  "seeds": [
+    7,
+    8
+  ],
+  "version": 1
+}

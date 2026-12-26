@@ -1,0 +1,432 @@
+{
+  "completed": 12,
+  "games": [
+    "games/7.chase.idle.json",
+    "games/7.chase.shape.json",
+    "games/7.idle.chase.json",
+    "games/7.idle.shape.json",
+    "games/7.shape.chase.json",
+    "games/7.shape.idle.json",
+    "games/8.chase.idle.json",
+    "games/8.chase.shape.json",
+    "games/8.idle.chase.json",
+    "games/8.idle.shape.json",
+    "games/8.shape.chase.json",
+    "games/8.shape.idle.json"
+  ],
+  "league": "ea66ea11337195c884f362faab9eb60b0fa12aaae8c61a396f0dedf3190559fc",
+  "scheduled": 12,
+  "standings": {
+    "dominance": {
+      "cycle_count": 0,
+      "cycles": [],
+      "edge_count": 3,
+      "rule": "Strictly more head-to-head points (3/1/0). Observed chordless cycles only.",
+      "tied_pairs": 0
+    },
+    "games": 12,
+    "head_to_head": {
+      "chase": {
+        "idle": {
+          "conceded": 0.0,
+          "draw": 0.0,
+          "draws": 0,
+          "goal_difference": 2.25,
+          "goals": 2.25,
+          "interception": 0.0,
+          "kick": 6.5,
+          "loss": 0.0,
+          "losses": 0,
+          "matches": 4,
+          "pass_accuracy": 0.0,
+          "pass_attempt": 0.0,
+          "pass_complete": 0.0,
+          "per_seed": [
+            {
+              "goal_difference": 2.0,
+              "point_margin": 3.0,
+              "points_per_game": 3.0,
+              "seed": 7
+            },
+            {
+              "goal_difference": 2.5,
+              "point_margin": 3.0,
+              "points_per_game": 3.0,
+              "seed": 8
+            }
+          ],
+          "point_margin": 3.0,
+          "points": 12,
+          "points_per_game": 3.0,
+          "possession": 13.5,
+          "possession_fraction": 0.19285714285714284,
+          "return": 2.3539041060421555,
+          "standard_error": {
+            "goal_difference": 0.25,
+            "point_margin": 0.0,
+            "points_per_game": 0.0
+          },
+          "touch": 5.25,
+          "win": 1.0,
+          "wins": 4
+        },
+        "shape": {
+          "conceded": 1.0,
+          "draw": 0.0,
+          "draws": 0,
+          "goal_difference": -1.0,
+          "goals": 0.0,
+          "interception": 0.0,
+          "kick": 3.5,
+          "loss": 1.0,
+          "losses": 4,
+          "matches": 4,
+          "pass_accuracy": 0.0,
+          "pass_attempt": 0.0,
+          "pass_complete": 0.0,
+          "per_seed": [
+            {
+              "goal_difference": -1.0,
+              "point_margin": -3.0,
+              "points_per_game": 0.0,
+              "seed": 7
+            },
+            {
+              "goal_difference": -1.0,
+              "point_margin": -3.0,
+              "points_per_game": 0.0,
+              "seed": 8
+            }
+          ],
+          "point_margin": -3.0,
+          "points": 0,
+          "points_per_game": 0.0,
+          "possession": 4.0,
+          "possession_fraction": 0.05714285714285714,
+          "return": -1.0528544498439758,
+          "standard_error": {
+            "goal_difference": 0.0,
+            "point_margin": 0.0,
+            "points_per_game": 0.0
+          },
+          "touch": 4.25,
+          "win": 0.0,
+          "wins": 0
+        }
+      },
+      "idle": {
+        "chase": {
+          "conceded": 2.25,
+          "draw": 0.0,
+          "draws": 0,
+          "goal_difference": -2.25,
+          "goals": 0.0,
+          "interception": 0.0,
+          "kick": 0.0,
+          "loss": 1.0,
+          "losses": 4,
+          "matches": 4,
+          "pass_accuracy": 0.0,
+          "pass_attempt": 0.0,
+          "pass_complete": 0.0,
+          "per_seed": [
+            {
+              "goal_difference": -2.0,
+              "point_margin": -3.0,
+              "points_per_game": 0.0,
+              "seed": 7
+            },
+            {
+              "goal_difference": -2.5,
+              "point_margin": -3.0,
+              "points_per_game": 0.0,
+              "seed": 8
+            }
+          ],
+          "point_margin": -3.0,
+          "points": 0,
+          "points_per_game": 0.0,
+          "possession": 4.5,
+          "possession_fraction": 0.06428571428571428,
+          "return": -2.3539041060421555,
+          "standard_error": {
+            "goal_difference": 0.25,
+            "point_margin": 0.0,
+            "points_per_game": 0.0
+          },
+          "touch": 4.25,
+          "win": 0.0,
+          "wins": 0
+        },
+        "shape": {
+          "conceded": 2.0,
+          "draw": 0.0,
+          "draws": 0,
+          "goal_difference": -2.0,
+          "goals": 0.0,
+          "interception": 0.0,
+          "kick": 0.0,
+          "loss": 1.0,
+          "losses": 4,
+          "matches": 4,
+          "pass_accuracy": 0.0,
+          "pass_attempt": 0.0,
+          "pass_complete": 0.0,
+          "per_seed": [
+            {
+              "goal_difference": -2.0,
+              "point_margin": -3.0,
+              "points_per_game": 0.0,
+              "seed": 7
+            },
+            {
+              "goal_difference": -2.0,
+              "point_margin": -3.0,
+              "points_per_game": 0.0,
+              "seed": 8
+            }
+          ],
+          "point_margin": -3.0,
+          "points": 0,
+          "points_per_game": 0.0,
+          "possession": 2.75,
+          "possession_fraction": 0.039285714285714285,
+          "return": -2.0910212970323325,
+          "standard_error": {
+            "goal_difference": 0.0,
+            "point_margin": 0.0,
+            "points_per_game": 0.0
+          },
+          "touch": 3.0,
+          "win": 0.0,
+          "wins": 0
+        }
+      },
+      "shape": {
+        "chase": {
+          "conceded": 0.0,
+          "draw": 0.0,
+          "draws": 0,
+          "goal_difference": 1.0,
+          "goals": 1.0,
+          "interception": 0.0,
+          "kick": 5.25,
+          "loss": 0.0,
+          "losses": 0,
+          "matches": 4,
+          "pass_accuracy": 0.6,
+          "pass_attempt": 1.25,
+          "pass_complete": 0.75,
+          "per_seed": [
+            {
+              "goal_difference": 1.0,
+              "point_margin": 3.0,
+              "points_per_game": 3.0,
+              "seed": 7
+            },
+            {
+              "goal_difference": 1.0,
+              "point_margin": 3.0,
+              "points_per_game": 3.0,
+              "seed": 8
+            }
+          ],
+          "point_margin": 3.0,
+          "points": 12,
+          "points_per_game": 3.0,
+          "possession": 5.25,
+          "possession_fraction": 0.075,
+          "return": 1.0528544498439758,
+          "standard_error": {
+            "goal_difference": 0.0,
+            "point_margin": 0.0,
+            "points_per_game": 0.0
+          },
+          "touch": 5.75,
+          "win": 1.0,
+          "wins": 4
+        },
+        "idle": {
+          "conceded": 0.0,
+          "draw": 0.0,
+          "draws": 0,
+          "goal_difference": 2.0,
+          "goals": 2.0,
+          "interception": 0.0,
+          "kick": 5.75,
+          "loss": 0.0,
+          "losses": 0,
+          "matches": 4,
+          "pass_accuracy": 0.0,
+          "pass_attempt": 0.0,
+          "pass_complete": 0.0,
+          "per_seed": [
+            {
+              "goal_difference": 2.0,
+              "point_margin": 3.0,
+              "points_per_game": 3.0,
+              "seed": 7
+            },
+            {
+              "goal_difference": 2.0,
+              "point_margin": 3.0,
+              "points_per_game": 3.0,
+              "seed": 8
+            }
+          ],
+          "point_margin": 3.0,
+          "points": 12,
+          "points_per_game": 3.0,
+          "possession": 5.75,
+          "possession_fraction": 0.08214285714285714,
+          "return": 2.0910212970323325,
+          "standard_error": {
+            "goal_difference": 0.0,
+            "point_margin": 0.0,
+            "points_per_game": 0.0
+          },
+          "touch": 2.25,
+          "win": 1.0,
+          "wins": 4
+        }
+      }
+    },
+    "seed_count": 2,
+    "seeds": [
+      7,
+      8
+    ],
+    "teams": {
+      "chase": {
+        "conceded": 0.5,
+        "draw": 0.0,
+        "draws": 0,
+        "goal_difference": 0.625,
+        "goals": 1.125,
+        "interception": 0.0,
+        "kick": 5.0,
+        "loss": 0.5,
+        "losses": 4,
+        "matches": 8,
+        "pass_accuracy": 0.0,
+        "pass_attempt": 0.0,
+        "pass_complete": 0.0,
+        "per_seed": [
+          {
+            "goal_difference": 0.5,
+            "point_margin": 0.0,
+            "points_per_game": 1.5,
+            "seed": 7
+          },
+          {
+            "goal_difference": 0.75,
+            "point_margin": 0.0,
+            "points_per_game": 1.5,
+            "seed": 8
+          }
+        ],
+        "point_margin": 0.0,
+        "points": 12,
+        "points_per_game": 1.5,
+        "possession": 8.75,
+        "possession_fraction": 0.125,
+        "return": 0.6505248280990898,
+        "standard_error": {
+          "goal_difference": 0.125,
+          "point_margin": 0.0,
+          "points_per_game": 0.0
+        },
+        "touch": 4.75,
+        "win": 0.5,
+        "wins": 4
+      },
+      "idle": {
+        "conceded": 2.125,
+        "draw": 0.0,
+        "draws": 0,
+        "goal_difference": -2.125,
+        "goals": 0.0,
+        "interception": 0.0,
+        "kick": 0.0,
+        "loss": 1.0,
+        "losses": 8,
+        "matches": 8,
+        "pass_accuracy": 0.0,
+        "pass_attempt": 0.0,
+        "pass_complete": 0.0,
+        "per_seed": [
+          {
+            "goal_difference": -2.0,
+            "point_margin": -3.0,
+            "points_per_game": 0.0,
+            "seed": 7
+          },
+          {
+            "goal_difference": -2.25,
+            "point_margin": -3.0,
+            "points_per_game": 0.0,
+            "seed": 8
+          }
+        ],
+        "point_margin": -3.0,
+        "points": 0,
+        "points_per_game": 0.0,
+        "possession": 3.625,
+        "possession_fraction": 0.05178571428571428,
+        "return": -2.222462701537244,
+        "standard_error": {
+          "goal_difference": 0.125,
+          "point_margin": 0.0,
+          "points_per_game": 0.0
+        },
+        "touch": 3.625,
+        "win": 0.0,
+        "wins": 0
+      },
+      "shape": {
+        "conceded": 0.0,
+        "draw": 0.0,
+        "draws": 0,
+        "goal_difference": 1.5,
+        "goals": 1.5,
+        "interception": 0.0,
+        "kick": 5.5,
+        "loss": 0.0,
+        "losses": 0,
+        "matches": 8,
+        "pass_accuracy": 0.6,
+        "pass_attempt": 0.625,
+        "pass_complete": 0.375,
+        "per_seed": [
+          {
+            "goal_difference": 1.5,
+            "point_margin": 3.0,
+            "points_per_game": 3.0,
+            "seed": 7
+          },
+          {
+            "goal_difference": 1.5,
+            "point_margin": 3.0,
+            "points_per_game": 3.0,
+            "seed": 8
+          }
+        ],
+        "point_margin": 3.0,
+        "points": 24,
+        "points_per_game": 3.0,
+        "possession": 5.5,
+        "possession_fraction": 0.07857142857142857,
+        "return": 1.5719378734381544,
+        "standard_error": {
+          "goal_difference": 0.0,
+          "point_margin": 0.0,
+          "points_per_game": 0.0
+        },
+        "touch": 4.0,
+        "win": 1.0,
+        "wins": 8
+      }
+    },
+    "uncertainty": "Sample standard errors of per-game means across independent seeds, grouping both sides and all included opponents. Undefined for one seed; few seeds or zero observed variation give little evidence about new seeds."
+  }
+}

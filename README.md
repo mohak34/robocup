@@ -1,6 +1,6 @@
 # Robot football | 3v3 self-play
 
-[Watch the scripted match](examples/match.svg) · [Inspect the trajectory](examples/match.json) · [Experiment configuration](configs/selfplay.toml)
+[Watch the scripted match](examples/match.svg) · [League results](examples/league/report.json) · [Experiment configuration](configs/selfplay.toml)
 
 Six robots play on a 12 × 8 m enclosed pitch. Each controller sees a ball tracker, its own state and nearby robots. During learning, a separate critic can see the whole pitch. The simulator, scripted opponents and replay exporter run with NumPy alone.
 
@@ -28,6 +28,36 @@ uv run --locked python -m robocup evaluate --policy shape --opponents chase shap
 | `idle` | Zero motor and kick commands; useful for testing contacts. |
 
 Choose `--scenario kickoff`, `passing`, `breakaway` or `random` for either `demo` or `evaluate`. A seed controls placement, reflections, the starting side and subsequent kickoffs. `passing` and `breakaway` use fixed formations with randomized sides and reflections. `random` spreads non-overlapping robots over the pitch. The same initial world is used twice per evaluation seed, swapping which team the candidate controls.
+
+## Resumable league
+
+`league` plays every distinct pair in both directions on each seed. All matchups share the same consecutive seeds, so changing the worker count, input order or roster cannot change a fixture's initial world. For three policies and two seeds there are `3 × 2 × 2 = 12` games. Here is a deliberate stop after five, followed by a two-worker restart:
+
+```sh
+uv run --locked python -m robocup league --policies shape chase idle --seed 7 --seeds 2 --steps 70 --out runs/mini --limit 5
+uv run --locked python -m robocup league --policies shape chase idle --seed 7 --seeds 2 --steps 70 --out runs/mini --workers 2
+uv run --locked python -m robocup inspect runs/mini/games/7.shape.chase.json --svg runs/mini/game.svg
+```
+
+The Python entry point is `robocup.league.run_league(out, policies, config, seeds, *, workers=1, limit=None, repair=False)`. Pass a `Path`, policy strings, `MatchConfig` and distinct integer seeds. Guard a multiprocessing script with `if __name__ == "__main__":`. Workers are local spawned processes (1–4; one runs inline). Each has at most one outstanding game and caches up to eight policies. For small matches process startup and replay I/O can dominate. Use one worker on memory-constrained systems, especially with Torch.
+
+**Persistence.** Use a dedicated local POSIX directory with `flock`, atomic rename and directory sync. A single coordinator locks the directory and atomically commits each checksummed trajectory. The [manifest](examples/league/manifest.json) fixes seeds, labels, policy digests, match parameters, engine source and runtime versions. Rerun with the same inputs after interruption: completed games are validated against their fixture, starting world, score and event-derived metrics. Missing games run again. An invalid game stops the run; `--repair` explicitly replays damaged files. Fix file permissions or nonregular paths directly. A changed manifest requires a new output directory. Only a complete schedule produces `report.json`. The checks protect against accidental corruption; they neither authenticate files nor prove that every coordinate follows the physics.
+
+**Reading the [sample report](examples/league/report.json).** `head_to_head[policy][opponent]` gives W/D/L, 3/1/0 points, team metrics and per-seed means. `point_margin` is points earned minus opponent points, per game. Standard errors are the sample standard deviation of the paired means divided by √(seed count); team totals group all opponents sharing that seed. One seed yields `null`. `dominance.cycles` lists observed cycles without decisive shortcuts, so an aggregate points leader can still have a losing matchup.
+
+In the included two-seed run `shape` beat `chase` 1–0 in all four games and completed three of five inferred passes. `chase` beat `idle` by 2.0 and 2.5 goals per game on the two respective seeds (paired standard error 0.25). No cycle appeared. Two seeds and seven-second games provide little evidence about longer matches or unseen starts, even when the measured error is zero.
+
+**One possession, two attempts.** In [seed 7, shape at home](examples/league/games/7.shape.chase.json), A2 kicks toward A1 at tick 34. Keeper A0 gains control at 36, cancelling the original attempt. A0 redirects at 37 and A1 receives at 40. A1 kicks at 41; no other player touches the ball before it crosses the line at 66. [Swapping sides](examples/league/games/7.chase.shape.json) gives the same winning policy a different route: B2 takes possession at tick 55 and scores at 57 without a completed pass.
+
+### Checkpoint entrants
+
+Use `label=path.pt` for the current actor or `label=path.pt@iteration` for a retained pool entry. For example, after the 100-iteration run below:
+
+```sh
+uv run --locked --extra rl python -m robocup league --policies shape chase latest=runs/selfplay/latest.pt earlier=runs/selfplay/latest.pt@95 --seed 1000000 --seeds 3 --out runs/checkpoint-league
+```
+
+Identity uses the deterministic actor tensors and implementation, independent of file location, optimizer state and checkpoint serialization. Duplicate actors, missing snapshots and changed weights under the same label are rejected. Use immutable trusted checkpoints and separate evaluation seeds. League reports are read-only inputs for human analysis; they never feed the training sampler.
 
 ## Simulator API
 
@@ -79,7 +109,9 @@ The shared team reward is zero-sum. From A's perspective: `goals_for − goals_a
 
 The optional CPU PyTorch implementation uses one shared two-layer actor, a learned diagonal Gaussian scale and a tanh transform with a stable log-Jacobian. A separate MLP predicts one centralized team value per timestep. Rollouts store pre-tanh actions and old log probabilities. GAE stops at match boundaries; goals continue the same episode. PPO normalizes team advantages, clips per-player ratios and value changes, estimates bounded-action entropy by sampling, and clips gradient norms. Minibatches shuffle timesteps while keeping teammates together.
 
-The [default config](configs/selfplay.toml) alternates sides across four complete matches per iteration. Each match samples a frozen opponent uniformly from the pool with probability 0.7, otherwise `shape` or `chase`. The pool starts with the initial network, adds a snapshot every five iterations and keeps the newest eight. Opponents and evaluation use deterministic actor means. Every ten iterations, evaluation plays both sides against both fixed policies on three held-out seeds. JSON lines include opponent IDs, match metrics, losses, entropy, approximate KL, clip fraction and gradient norm.
+The [default config](configs/selfplay.toml) alternates sides across four complete matches per iteration. With probability 0.7 the opponent comes from the frozen pool; otherwise it is `shape` or `chase`. The pool starts with the initial network, adds a snapshot every five iterations and keeps the newest eight. Opponents and evaluation use deterministic actor means. Every ten iterations, evaluation plays both sides against both fixed policies on three held-out seeds. JSON lines include opponent IDs, match metrics, losses, entropy, approximate KL, clip fraction and gradient norm.
+
+`sampling = "uniform"` preserves the original random stream. For a new run, set `sampling = "performance"` to allocate 80% of the self-play distribution proportionally to `(1 + losses + 0.5 × draws) / (1 + games)` and spread 20% uniformly. Results are from the learner's perspective over the last 16 completed training games per active snapshot. The prior gives unseen opponents full weight; the uniform floor retains easier opponents. This may oversample unbeatable opponents. Held-out seeds (`seed >= eval_seed`), unfinished games and scripted opponents never contribute. Eviction drops the history. `sampling.next` reports recent W/D/L and probabilities conditional on self-play. Checkpoints preserve histories, mode and RNG; legacy checkpoints resume uniformly with empty histories.
 
 ### Future training and inference
 
@@ -98,6 +130,7 @@ uv run --locked --extra rl python -m robocup demo --home runs/selfplay/latest.pt
 
 ```sh
 uv run --locked --extra rl pytest -q tests/test_physics.py tests/test_env.py tests/test_replay.py tests/test_mappo.py tests/test_checkpoint.py
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 uv run --locked --extra rl pytest -q tests/test_league.py tests/test_standings.py tests/test_sampling.py
 uv run --locked --extra rl ty check robocup tests
 uv run --locked ruff check robocup tests
 uv run --locked ruff format --check robocup tests

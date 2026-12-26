@@ -11,7 +11,7 @@ from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from functools import lru_cache
-from itertools import permutations
+from itertools import islice, permutations
 from pathlib import Path
 
 import numpy as np
@@ -125,7 +125,7 @@ def _read(path: Path, fixture: Fixture) -> GameResult:
     ):
         raise ValueError("wrong initial world")
     previous_x = first.ball[0]
-    for frame in frames[1:]:
+    for frame in islice(frames, 1, None):
         audit.tick = frame.step
         audit.account(frame.events, frame.owner, frame.ball[0] - previous_x)
         if audit.score != frame.score:
@@ -148,6 +148,7 @@ def _init_worker(has_network: bool) -> None:
 def _run(out: Path, jobs: list[Fixture], workers: int) -> Iterator[GameResult]:
     active: Fixture | None = None
     has_network = any(f.home.path or f.away.path for f in jobs)
+    workers = min(workers, len(jobs))
     threads = None
     try:
         if workers == 1:
@@ -159,10 +160,11 @@ def _run(out: Path, jobs: list[Fixture], workers: int) -> Iterator[GameResult]:
             for active in jobs:
                 result, payload = _play(active)
                 _commit(out / active.path, payload)
+                del payload
                 yield result
             return
         with ProcessPoolExecutor(
-            max_workers=min(workers, len(jobs)),
+            max_workers=workers,
             mp_context=multiprocessing.get_context("spawn"),
             initializer=_init_worker,
             initargs=(has_network,),
@@ -175,10 +177,12 @@ def _run(out: Path, jobs: list[Fixture], workers: int) -> Iterator[GameResult]:
                 if not pending:
                     break
                 ready, _ = wait(pending, return_when=FIRST_COMPLETED)
-                for future in ready:
+                while ready:
+                    future = ready.pop()
                     active = pending.pop(future)
                     result, payload = future.result()
                     _commit(out / active.path, payload)
+                    del payload, future
                     yield result
     except Exception as exc:
         where = active.path if active else "worker startup"
@@ -217,10 +221,11 @@ def run_league(
         raise ValueError("need at least two uniquely named policies")
     if len({p.digest for p in roster}) != len(roster):
         raise ValueError("duplicate policy content")
+    seed_order = sorted(seeds)
     manifest = {
         "version": 1,
         "config": asdict(config),
-        "seeds": sorted(seeds),
+        "seeds": seed_order,
         "policies": {p.name: p.digest for p in roster},
         "engine": source_digest("types", "physics", "env", "evaluation"),
         "python": platform.python_version(),
@@ -228,17 +233,19 @@ def run_league(
     }
     contents = _json(manifest)
     league_id = hashlib.sha256(contents).hexdigest()
-    schedule = [
-        Fixture(home, away, seed, config, league_id)
-        for seed in sorted(seeds)
-        for home, away in permutations(roster, 2)
-    ]
+    scheduled = len(seed_order) * len(roster) * (len(roster) - 1)
+
+    def fixtures() -> Iterator[Fixture]:
+        for seed in seed_order:
+            for home, away in permutations(roster, 2):
+                yield Fixture(home, away, seed, config, league_id)
+
     with _exclusive(out):
         report_path = out / "report.json"
         _prepare(out, contents)
         rows, todo = [], []
         try:
-            for fixture in schedule:
+            for fixture in fixtures():
                 path = out / fixture.path
                 try:
                     rows.append(_read(path, fixture))
@@ -248,7 +255,8 @@ def run_league(
                 except (ValueError, OverflowError, RecursionError) as exc:
                     if not repair:
                         raise ValueError(f"invalid {path}: {exc}; use --repair to replay") from exc
-                todo.append(fixture)
+                if limit is None or len(todo) < limit:
+                    todo.append(fixture)
         except (ValueError, OSError):
             report_path.unlink(missing_ok=True)
             sync_directory(out)
@@ -256,18 +264,21 @@ def run_league(
         if todo:
             report_path.unlink(missing_ok=True)
             sync_directory(out)
-            rows.extend(_run(out, todo[:limit], workers))
+            rows.extend(_run(out, todo, workers))
+            todo.clear()
         progress: dict[str, object] = {
             "league": league_id,
             "completed": len(rows),
-            "scheduled": len(schedule),
+            "scheduled": scheduled,
         }
-        if len(rows) < len(schedule):
+        if len(rows) < scheduled:
             return progress
+        table = standings(rows)
+        rows.clear()
         report = {
             **progress,
-            "games": [f.path for f in schedule],
-            "standings": standings(rows),
+            "games": [f.path for f in fixtures()],
+            "standings": table,
         }
         _commit(report_path, _json(report))
         return report

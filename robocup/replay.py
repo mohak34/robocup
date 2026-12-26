@@ -3,7 +3,7 @@
 import hashlib
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from xml.etree.ElementTree import Element, ElementTree, SubElement
 
@@ -68,7 +68,18 @@ def encode_replay(
     data: dict[str, object] = {
         "version": VERSION,
         "metadata": metadata,
-        "frames": [asdict(f) for f in frames],
+        # Positions and scores were copied at capture time. Encoding only reads them.
+        "frames": [
+            {
+                "step": f.step,
+                "pos": f.pos,
+                "ball": f.ball,
+                "score": f.score,
+                "events": [vars(e) for e in f.events],
+                "owner": f.owner,
+            }
+            for f in frames
+        ],
     }
     if checksum:
         data["sha256"] = _digest(data)

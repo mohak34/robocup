@@ -1,12 +1,16 @@
 """Deterministic matches and paired evaluation, independent of the learning backend."""
 
 from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .env import Match, MatchConfig, Transition, possession
 from .policies import BASELINES, Policy
-from .replay import Frame
+from .types import N
+
+if TYPE_CHECKING:
+    from .replay import Frame
 
 
 def play(
@@ -15,15 +19,19 @@ def play(
     away: Policy,
     record: Callable[[Match, Transition], None] | None = None,
 ) -> None:
+    actions = np.empty((2, N, 4), dtype=np.float64)
     while game.tick < game.config.steps:
         obs = game.observe()
-        result = game.step(np.stack([home(obs[0]), away(obs[1])]))
+        np.stack((home(obs[0]), away(obs[1])), out=actions)
+        result = game.step(actions)
         if record:
             record(game, result)
 
 
-def record_match(game: Match, home: Policy, away: Policy) -> list[Frame]:
+def record_match(game: Match, home: Policy, away: Policy) -> list["Frame"]:
     """Copy the live world each tick, including the scoring frame before any restart."""
+    from .replay import Frame
+
     w = game.world
     frames = [
         Frame(game.tick, w.pos.tolist(), w.ball.tolist(), game.score.copy(), [], possession(w))

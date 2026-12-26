@@ -3,12 +3,12 @@
 import argparse
 import json
 import math
+import pickle
 import random
 import tomllib
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Self
 
 import numpy as np
@@ -20,6 +20,7 @@ from .evaluation import evaluate, summarize
 from .mappo import ActorCritic, PPOConfig, gae, update
 from .policies import BASELINES, Policy
 from .sampling import Sampling, SnapshotSampler
+from .storage import atomic_output
 from .types import Array, N
 
 
@@ -75,12 +76,17 @@ class Config:
 
     @classmethod
     def parse(cls, data: dict) -> Self:
+        if not isinstance(data, dict):
+            raise ValueError("expected a training configuration table")
         fields = data.copy()
-        return cls(
-            match=MatchConfig(**fields.pop("match", {})),
-            ppo=PPOConfig(**fields.pop("ppo", {})),
-            **fields,
-        )
+        try:
+            return cls(
+                match=MatchConfig(**fields.pop("match", {})),
+                ppo=PPOConfig(**fields.pop("ppo", {})),
+                **fields,
+            )
+        except TypeError as exc:
+            raise ValueError(f"invalid training configuration: {exc}") from exc
 
 
 def inference(model: ActorCritic) -> Policy:
@@ -94,8 +100,15 @@ def inference(model: ActorCritic) -> Policy:
     return policy
 
 
-def _checkpoint(path: Path) -> dict:
-    data = torch.load(path, map_location="cpu", weights_only=True)
+def _checkpoint(path: Path, *, mapped: bool = False) -> dict:
+    # Only immutable inference inputs use file-backed storage. Old non-ZIP saves need eager IO.
+    if mapped:
+        with path.open("rb") as stream:
+            mapped = stream.read(4) == b"PK\x03\x04"
+    try:
+        data = torch.load(path, map_location="cpu", weights_only=True, mmap=mapped)
+    except (EOFError, pickle.UnpicklingError, RuntimeError) as exc:
+        raise ValueError(f"unreadable checkpoint {path}: {exc}") from exc
     if not isinstance(data, dict) or data.get("version") != 1:
         raise ValueError("unsupported checkpoint")
     # Validate dimensions before constructing a network from serialized metadata.
@@ -114,11 +127,30 @@ def _checkpoint(path: Path) -> dict:
     return data
 
 
+def _finite_model(model: ActorCritic) -> None:
+    for name, parameter in model.named_parameters():
+        if not torch.isfinite(parameter).all():
+            raise ValueError(f"non-finite model parameter: {name}")
+
+
+def load_model(path: Path, snapshot: int | None = None) -> ActorCritic:
+    """Copy one network out of a checkpoint without consuming the learner's random stream."""
+    data = _checkpoint(path, mapped=True)
+    state = data["model"]
+    if snapshot is not None:
+        matches = [params for step, params in data["pool"] if step == snapshot]
+        if len(matches) != 1:
+            raise ValueError(f"expected exactly one frozen snapshot at iteration {snapshot}")
+        state = matches[0]
+    with torch.random.fork_rng(devices=[]):
+        model = ActorCritic(OBS_DIM, STATE_DIM, data["config"]["hidden"])
+    model.load_state_dict(state)
+    _finite_model(model)
+    return model.eval().requires_grad_(False)
+
+
 def load_policy(path: Path) -> Policy:
-    data = _checkpoint(path)
-    model = ActorCritic(OBS_DIM, STATE_DIM, data["config"]["hidden"])
-    model.load_state_dict(data["model"])
-    return inference(model.eval().requires_grad_(False))
+    return inference(load_model(path))
 
 
 @dataclass
@@ -149,6 +181,7 @@ class Trainer:
             raise ValueError("cannot freeze an earlier iteration")
         if self.pool and self.pool[-1][0] == self.iteration:
             return
+        _finite_model(self.model)
         snapshot = deepcopy(self.model).eval().requires_grad_(False)
         self.pool.append((self.iteration, snapshot))
         self.pool = self.pool[-self.config.pool_size :]
@@ -265,8 +298,25 @@ class Trainer:
             report["evaluation"] = evaluate(inference(self.model), c.match, seeds)
         return report
 
+    def _validate_learner(self) -> None:
+        _finite_model(self.model)
+        for param, state in self.optimizer.state.items():
+            if not isinstance(param, Tensor) or not isinstance(state, dict):
+                raise ValueError("invalid Adam parameter state")
+            if state and not {"step", "exp_avg", "exp_avg_sq"} <= state.keys():
+                raise ValueError("incomplete Adam state")
+            for name, value in state.items():
+                if name in ("exp_avg", "exp_avg_sq") and (
+                    not isinstance(value, Tensor) or value.shape != param.shape
+                ):
+                    raise ValueError(f"invalid Adam {name} shape")
+                if isinstance(value, Tensor):
+                    if not torch.isfinite(value).all():
+                        raise ValueError(f"non-finite Adam state: {name}")
+
     def save(self, path: Path) -> None:
         """Save at an iteration boundary, when there are no live matches."""
+        self._validate_learner()
         data = {
             "version": 1,
             "config": asdict(self.config),
@@ -279,34 +329,38 @@ class Trainer:
             "torch_rng": torch.get_rng_state(),
         }
         path.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-            temp = Path(tmp.name)
-        try:
-            torch.save(data, temp)
-            temp.replace(path)
-        finally:
-            temp.unlink(missing_ok=True)
+        with atomic_output(path) as stream:
+            torch.save(data, stream)
 
     @classmethod
     def restore(cls, path: Path) -> Self:
         data = _checkpoint(path)
-        trainer = cls(Config.parse(data["config"]))
-        trainer.iteration = data["iteration"]
+        config = Config.parse(data["config"])
+        iteration = data.get("iteration")
+        if type(iteration) is not int or iteration < 0:
+            raise ValueError("invalid checkpoint iteration")
         indices = [i for i, _ in data["pool"]]
-        trainer.sampler.set_pool(indices)
-        if len(indices) > trainer.config.pool_size or indices[-1] > trainer.iteration:
+        sampler = SnapshotSampler(config.sampling, config.eval_seed)
+        sampler.set_pool(indices)
+        if len(indices) > config.pool_size or indices[-1] > iteration:
             raise ValueError("invalid checkpoint pool size or snapshot iteration")
         # Legacy v1 checkpoints had neither a sampling mode nor results.
         if ("sampler" in data) != ("sampling" in data["config"]):
             raise ValueError("sampler history and sampling mode must be saved together")
         if "sampler" in data:
-            trainer.sampler.restore(data["sampler"])
+            sampler.restore(data["sampler"])
+        with torch.random.fork_rng(devices=[]):
+            trainer = cls(config)
+        trainer.iteration = iteration
+        trainer.sampler = sampler
         trainer.model.load_state_dict(data["model"])
         trainer.optimizer.load_state_dict(data["optimizer"])
-        trainer.pool.clear()
+        trainer._validate_learner()
+        _, initial = trainer.pool.pop()
         for index, state in data["pool"]:
-            frozen = deepcopy(trainer.model).eval().requires_grad_(False)
+            frozen = deepcopy(initial) if trainer.pool else initial
             frozen.load_state_dict(state)
+            _finite_model(frozen)
             trainer.pool.append((index, frozen))
         trainer.rng.setstate(data["random"])
         torch.set_rng_state(data["torch_rng"])
@@ -325,19 +379,25 @@ def main() -> None:
     path: Path = args.out or args.resume
     if not path:
         parser.error("--out required for new run")
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        parser.error("checkpoint output must be a regular file")
     if path.exists() and path != args.resume:
         parser.error("checkpoint already exists; use --resume or another --out")
-    if args.resume:
-        trainer = Trainer.restore(args.resume)
-    else:
-        with args.config.open("rb") as stream:
-            trainer = Trainer(Config.parse(tomllib.load(stream)))
+    try:
+        if args.resume:
+            trainer = Trainer.restore(args.resume)
+        else:
+            with args.config.open("rb") as stream:
+                trainer = Trainer(Config.parse(tomllib.load(stream)))
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        parser.error(f"cannot start training: {exc}")
     if args.until <= trainer.iteration:
         parser.error("--until must exceed current iteration")
     while trainer.iteration < args.until:
-        report = trainer.train_iteration()
+        report = json.dumps(trainer.train_iteration(), allow_nan=False)
         trainer.save(path)
-        print(json.dumps(report, allow_nan=False), flush=True)
+        print(report, flush=True)
 
 
 if __name__ == "__main__":

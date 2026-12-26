@@ -13,7 +13,6 @@ from dataclasses import asdict, dataclass
 from functools import lru_cache
 from itertools import permutations
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import numpy as np
 
@@ -22,6 +21,7 @@ from .env import Match, MatchConfig, possession
 from .evaluation import record_match
 from .replay import encode_replay, load_replay
 from .standings import GameResult, standings
+from .storage import atomic_output, sync_directory
 
 MAX_WORKERS = 4
 
@@ -52,26 +52,9 @@ def _json(data: object) -> bytes:
     return (json.dumps(data, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
 
 
-def _sync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def _commit(path: Path, data: bytes) -> None:
-    with NamedTemporaryFile(dir=path.parent, delete=False, prefix=".pending-") as tmp:
-        pending = Path(tmp.name)
-        try:
-            tmp.write(data)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            tmp.close()
-            pending.replace(path)
-            _sync_directory(path.parent)
-        finally:
-            pending.unlink(missing_ok=True)
+    with atomic_output(path) as stream:
+        stream.write(data)
 
 
 @contextmanager
@@ -103,7 +86,7 @@ def _prepare(out: Path, manifest: bytes) -> None:
     if games.is_symlink():
         raise ValueError("games must be a local directory")
     games.mkdir(exist_ok=True)
-    _sync_directory(out)
+    sync_directory(out)
 
 
 # Each spawned worker checks the network it actually loaded, then reuses that frozen copy.
@@ -268,11 +251,11 @@ def run_league(
                 todo.append(fixture)
         except (ValueError, OSError):
             report_path.unlink(missing_ok=True)
-            _sync_directory(out)
+            sync_directory(out)
             raise
         if todo:
             report_path.unlink(missing_ok=True)
-            _sync_directory(out)
+            sync_directory(out)
             rows.extend(_run(out, todo[:limit], workers))
         progress: dict[str, object] = {
             "league": league_id,

@@ -27,28 +27,13 @@ def source_digest(*modules: str) -> str:
 def _network(path: Path, snapshot: int | None) -> tuple[str, Policy]:
     import torch
 
-    from .env import OBS_DIM, STATE_DIM
-    from .mappo import ActorCritic
-    from .train import _checkpoint, inference
+    from .train import inference, load_model
 
     try:
-        data = _checkpoint(path)
-        state = data["model"]
-        if snapshot is not None:
-            matches = [params for step, params in data["pool"] if step == snapshot]
-            if len(matches) != 1:
-                raise ValueError(f"expected exactly one frozen snapshot at iteration {snapshot}")
-            state = matches[0]
-        # Constructor initialization must not advance a caller's sampling stream.
-        with torch.random.fork_rng(devices=[]):
-            model = ActorCritic(OBS_DIM, STATE_DIM, data["config"]["hidden"])
-        model.load_state_dict(state)
-        model.eval().requires_grad_(False)
+        model = load_model(path, snapshot)
         digest = hashlib.sha256(source_digest("mappo", "entrants", "train").encode())
         digest.update(torch.__version__.encode())
         for key, tensor in sorted(model.actor.state_dict().items()):
-            if not torch.isfinite(tensor).all():
-                raise ValueError(f"non-finite actor parameter {key}")
             digest.update(f"{key}:{tensor.dtype}:{tuple(tensor.shape)}:".encode())
             digest.update(tensor.contiguous().numpy().tobytes())
         return digest.hexdigest(), inference(model)
